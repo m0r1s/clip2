@@ -1,0 +1,457 @@
+//! Settings. They are in the text file `openclip.ini` next to the program file.
+//! No registry and no hidden folder: the program is portable.
+
+use std::path::PathBuf;
+use windows::Win32::Foundation::SYSTEMTIME;
+
+/// The parts of a clip name that the program fills in, in their order.
+pub const TOKENS: [&str; 3] = ["{game}", "{date}", "{time}"];
+pub const NAME: &str = "{game} {date} {time}";
+
+/// The parts of a pattern: the user's own text, then which of `TOKENS` are on.
+pub fn name_parts(pattern: &str) -> (String, [bool; 3]) {
+    let text = TOKENS.iter().fold(pattern.to_string(), |t, k| t.replace(k, " "));
+    (text.split_whitespace().collect::<Vec<_>>().join(" "), TOKENS.map(|t| pattern.contains(t)))
+}
+
+/// The pattern for these parts. The own text is first.
+pub fn name_pattern(text: &str, on: [bool; 3]) -> String {
+    let mut v = vec![file_name(text)];
+    v.extend(TOKENS.iter().zip(on).filter(|t| t.1).map(|t| t.0.to_string()));
+    v.retain(|t| !t.is_empty());
+    v.join(" ")
+}
+
+/// The forms of the date in clip names: the text in the settings file and the example in the window.
+pub const DATES: [&str; 4] = ["2026-12-22", "22-12-2026", "12-22-2026", "20261222"];
+/// The corners for the popup.
+pub const CORNERS: [&str; 4] = ["Top right", "Top left", "Bottom right", "Bottom left"];
+
+/// A length that the user typed, in seconds: "45", "45 s", "1:30", "2 min" or "1.5 min".
+pub fn parse_length(t: &str) -> Option<u32> {
+    let t = t.trim().to_lowercase().replace(',', ".");
+    let s = if let Some((m, s)) = t.split_once(':') {
+        let s = s.trim().parse::<u32>().ok().filter(|s| *s < 60)?;
+        (m.trim().parse::<u32>().ok()? as f64) * 60.0 + s as f64
+    } else {
+        let n = t.trim_end_matches(|c: char| c.is_alphabetic()).trim_end();
+        let unit = t[n.len()..].trim();
+        let k = if unit.is_empty() || unit.starts_with('s') { 1.0 } else if unit.starts_with('m') { 60.0 } else { return None };
+        n.parse::<f64>().ok()? * k
+    };
+    // Too short or too long: the nearest length that is possible.
+    (s >= 0.0).then(|| s.clamp(5.0, 600.0).round() as u32)
+}
+
+/// The stops of the slider for the clip length: small steps for short clips, large ones for long clips.
+pub fn stops() -> Vec<u32> {
+    (5..60).step_by(5).chain((60..120).step_by(15)).chain((120..300).step_by(30)).chain((300..=600).step_by(60)).collect()
+}
+
+/// The place of a length on that slider, from 0 to 1.
+pub fn stop_place(seconds: u32) -> f32 {
+    let s = stops();
+    let i = s.iter().rposition(|v| *v <= seconds).unwrap_or(0);
+    let more = s.get(i + 1).map_or(0.0, |n| seconds.saturating_sub(s[i]) as f32 / (n - s[i]) as f32);
+    (i as f32 + more) / (s.len() - 1) as f32
+}
+
+/// Recorder presets: name, height, frame rate, quality. A height of 0 is the height of the screen.
+pub const PRESETS: [(u32, &str, u32, u32, u32); 4] = [(0, "Light", 720, 30, 60), (1, "Balanced", 1080, 60, 60), (2, "High", 0, 60, 70), (3, "Max", 0, 120, 90)];
+
+/// A text that Windows takes as a file name.
+pub fn file_name(t: &str) -> String {
+    let t: String = t.chars().filter(|c| !"\\/:*?\"<>|".contains(*c) && !c.is_control()).collect();
+    t.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches('.').chars().take(150).collect()
+}
+
+/// The name of a new clip, without the ending.
+/// `date` is a number in `DATES`.
+pub fn clip_name(pattern: &str, game: Option<&str>, t: SYSTEMTIME, date: u32) -> String {
+    let (y, m, d) = (t.wYear, t.wMonth, t.wDay);
+    let date = match date {
+        1 => format!("{d:02}-{m:02}-{y:04}"),
+        2 => format!("{m:02}-{d:02}-{y:04}"),
+        3 => format!("{y:04}{m:02}{d:02}"),
+        _ => format!("{y:04}-{m:02}-{d:02}"),
+    };
+    let time = format!("{:02}-{:02}-{:02}", t.wHour, t.wMinute, t.wSecond);
+    let n = file_name(&pattern.replace("{game}", game.unwrap_or(crate::games::DESKTOP)).replace("{date}", &date).replace("{time}", &time));
+    if n.is_empty() { format!("OpenClip {date} {time}") } else { n }
+}
+
+/// The Videos folder of this user. It can be on another drive.
+fn videos() -> PathBuf {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Videos, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    unsafe {
+        if let Ok(p) = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None) {
+            let t = p.to_string();
+            CoTaskMemFree(Some(p.0 as *const _));
+            if let Ok(t) = t {
+                return t.into();
+            }
+        }
+    }
+    PathBuf::from(std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into())).join("Videos")
+}
+
+/// A key that saves a clip, and the length of that clip.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Key {
+    pub vk: u32,
+    pub mods: u32,
+    pub seconds: u32,
+}
+
+/// More keys than this do not fit the settings and nobody can remember them.
+pub const KEYS: usize = 4;
+
+impl Key {
+    /// The middle button or a side button of the mouse.
+    pub fn is_mouse(&self) -> bool {
+        (4..=6).contains(&self.vk)
+    }
+
+    /// The key as text, for example "Ctrl+Shift+F8".
+    pub fn name(&self) -> String {
+        let mut t = String::new();
+        for (bit, name) in [(2, "Ctrl+"), (1, "Alt+"), (4, "Shift+"), (8, "Win+")] {
+            if self.mods & bit != 0 {
+                t.push_str(name);
+            }
+        }
+        match self.vk {
+            0x70..=0x87 => t.push_str(&format!("F{}", self.vk - 0x6f)),
+            0x30..=0x39 | 0x41..=0x5a => t.push(self.vk as u8 as char),
+            4..=6 => t.push_str(&format!("Mouse {}", self.vk - 1)),
+            v => t.push_str(&format!("key {v}")),
+        }
+        t
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Settings {
+    /// The first key and its length. The buttons "Save clip" use this length.
+    pub clip_seconds: u32,
+    pub fps: u32,
+    /// Output height in pixels. 0 = the height of the screen.
+    pub height: u32,
+    /// 1 to 100. Higher is a better picture and a larger buffer.
+    pub quality: u32,
+    /// Windows virtual key code. 0x77 is F8.
+    pub hotkey_vk: u32,
+    /// 1 = Alt, 2 = Ctrl, 4 = Shift, 8 = Win. Add the numbers.
+    pub hotkey_mods: u32,
+    /// The other keys, each with its own length.
+    pub more: Vec<Key>,
+    pub folder: PathBuf,
+    pub desktop_audio: bool,
+    pub mic: bool,
+    /// The ids of the devices. Empty = the default one of Windows.
+    pub sound_device: String,
+    pub mic_device: String,
+    /// The id of the screen to record. Empty = automatic.
+    pub screen: String,
+    /// Keep the replay in a temporary file, not in RAM.
+    pub disk: bool,
+    /// Loudness of the microphone in new clips, 0 to 200 percent.
+    pub mic_volume: u32,
+    /// Show a popup in the screen corner after a save.
+    pub popup: bool,
+    /// Where the popup is: a number in `CORNERS`.
+    pub corner: u32,
+    /// Play a short sound when a clip is saved or not saved.
+    pub sound: bool,
+    /// Sound of the clip viewer, 0 to 100. Not for the recorder.
+    pub volume: u32,
+    /// Order of the library. See `SORTS` in `ui.rs`.
+    pub sort: u32,
+    /// Pattern for the names of new clips. See `clip_name`.
+    pub name: String,
+    /// The form of the date in these names: a number in `DATES`.
+    pub date: u32,
+    /// Put new clips into one folder for each game.
+    pub folders: bool,
+    /// Show the game in the Discord status.
+    pub discord: bool,
+    /// The editor shows the column with all clips.
+    pub column: bool,
+    /// The largest file that Discord takes, in MB. See `share::LIMITS`.
+    pub discord_mb: u32,
+    /// Ask GitHub for a new version, once per day.
+    pub updates: bool,
+    /// The new version that a popup told about.
+    pub told: String,
+    /// Games that the user added: the program and the name.
+    pub games: Vec<(String, String)>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            clip_seconds: 30,
+            fps: 60,
+            height: 0,
+            quality: 70,
+            hotkey_vk: 0x77,
+            hotkey_mods: 0,
+            more: vec![],
+            folder: videos().join("OpenClip"),
+            desktop_audio: true,
+            mic: false,
+            sound_device: String::new(),
+            mic_device: String::new(),
+            screen: String::new(),
+            disk: false,
+            mic_volume: 100,
+            popup: true,
+            corner: 0,
+            sound: true,
+            volume: 80,
+            sort: 0,
+            name: NAME.into(),
+            date: 0,
+            folders: false,
+            discord: false,
+            column: true,
+            discord_mb: 20,
+            updates: true,
+            told: String::new(),
+            games: vec![],
+        }
+    }
+}
+
+impl Settings {
+    pub fn path() -> PathBuf {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("openclip.exe"));
+        exe.with_file_name("openclip.ini")
+    }
+
+    /// Read the file. A missing file or a bad value gives the default.
+    pub fn load() -> Self {
+        let mut s = Settings::default();
+        let Ok(text) = std::fs::read_to_string(Self::path()) else { return s };
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let (k, v) = (k.trim(), v.trim());
+            let num = v.parse::<u32>().ok();
+            let flag = matches!(v, "1" | "true" | "yes" | "on");
+            match (k, num) {
+                ("clip_seconds", Some(n)) => s.clip_seconds = n,
+                ("fps", Some(n)) => s.fps = n,
+                ("height", Some(n)) => s.height = n,
+                ("quality", Some(n)) => s.quality = n,
+                ("hotkey_vk", Some(n)) => s.hotkey_vk = n,
+                ("hotkey_mods", Some(n)) => s.hotkey_mods = n,
+                ("key", _) => {
+                    let n: Vec<u32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                    if let ([seconds, vk @ 1..=0xfe, mods], true) = (&n[..], s.more.len() + 1 < KEYS) {
+                        s.more.push(Key { vk: *vk, mods: mods & 15, seconds: (*seconds).clamp(5, 600) });
+                    }
+                }
+                ("mic_volume", Some(n)) => s.mic_volume = n.min(200),
+                ("volume", Some(n)) => s.volume = n.min(100),
+                ("sort", Some(n)) => s.sort = n,
+                ("folder", _) if !v.is_empty() => s.folder = PathBuf::from(v),
+                ("name", _) if !file_name(v).is_empty() => s.name = file_name(v),
+                ("column", _) => s.column = flag,
+                ("discord_mb", Some(n)) => s.discord_mb = n.clamp(5, 500),
+                ("desktop_audio", _) => s.desktop_audio = flag,
+                ("mic", _) => s.mic = flag,
+                ("sound_device", _) => s.sound_device = v.into(),
+                ("mic_device", _) => s.mic_device = v.into(),
+                ("screen", _) => s.screen = v.into(),
+                ("disk", _) => s.disk = flag,
+                ("corner", Some(n)) => s.corner = n.min(3),
+                ("date", Some(n)) => s.date = n.min(3),
+                ("folders", _) => s.folders = flag,
+                ("discord", _) => s.discord = flag,
+                ("popup", _) => s.popup = flag,
+                ("sound", _) => s.sound = flag,
+                ("updates", _) => s.updates = flag,
+                ("told", _) => s.told = v.into(),
+                // "|" is not possible in a path.
+                ("game", _) => s.games.extend(v.split_once('|').filter(|g| !g.0.is_empty() && !g.1.is_empty()).map(|g| (g.0.into(), g.1.into()))),
+                _ => {}
+            }
+        }
+        s.clip_seconds = s.clip_seconds.clamp(5, 600);
+        s.fps = s.fps.clamp(10, 240);
+        s.quality = s.quality.clamp(1, 100);
+        s.hotkey_mods &= 15;
+        if s.hotkey_vk == 0 || s.hotkey_vk > 0xfe {
+            s.hotkey_vk = 0x77;
+        }
+        s
+    }
+
+    /// Favorite clips: a text file with one path in each line.
+    pub fn favorites_path() -> PathBuf {
+        Self::path().with_file_name("openclip-favorites.txt")
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let text = format!(
+            "clip_seconds={}\r\nfps={}\r\nheight={}\r\nquality={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}folder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\n{}",
+            self.clip_seconds,
+            self.fps,
+            self.height,
+            self.quality,
+            self.hotkey_vk,
+            self.hotkey_mods,
+            self.more.iter().map(|k| format!("key={},{},{}\r\n", k.seconds, k.vk, k.mods)).collect::<String>(),
+            self.folder.display(),
+            self.desktop_audio as u32,
+            self.mic as u32,
+            self.mic_volume,
+            self.popup as u32,
+            self.sound as u32,
+            self.volume,
+            self.sort,
+            self.name,
+            self.column as u32,
+            self.discord_mb,
+            self.updates as u32,
+            self.told,
+            self.screen,
+            self.sound_device,
+            self.mic_device,
+            self.disk as u32,
+            self.corner,
+            self.date,
+            self.folders as u32,
+            self.discord as u32,
+            self.games.iter().map(|g| format!("game={}|{}\r\n", g.0, g.1)).collect::<String>()
+        );
+        std::fs::write(Self::path(), text)
+    }
+
+    /// All keys. The first is the main key.
+    pub fn keys(&self) -> Vec<Key> {
+        let first = Key { vk: self.hotkey_vk, mods: self.hotkey_mods, seconds: self.clip_seconds };
+        std::iter::once(first).chain(self.more.iter().copied()).collect()
+    }
+
+    pub fn set_keys(&mut self, mut v: Vec<Key>) {
+        if v.is_empty() {
+            return;
+        }
+        let first = v.remove(0);
+        (self.hotkey_vk, self.hotkey_mods, self.clip_seconds, self.more) = (first.vk, first.mods, first.seconds, v);
+    }
+
+    /// The buffer must hold the longest clip.
+    pub fn longest(&self) -> u32 {
+        self.keys().iter().map(|k| k.seconds).max().unwrap_or(30)
+    }
+
+    /// The main key as text.
+    pub fn hotkey_name(&self) -> String {
+        self.keys()[0].name()
+    }
+
+    /// What the keys do, in a few words.
+    pub fn keys_text(&self) -> String {
+        let k = self.keys();
+        if k.len() == 1 {
+            return format!("{} saves the last {}", k[0].name(), crate::ui::length_name(k[0].seconds));
+        }
+        k.iter().take(3).map(|k| format!("{} {}", k.name(), crate::ui::length_short(k.seconds))).collect::<Vec<_>>().join(", ")
+    }
+
+    /// One more key: a free one, with the next longer length that no key has.
+    pub fn next_key(&self) -> Option<Key> {
+        let k = self.keys();
+        if k.len() >= KEYS {
+            return None;
+        }
+        let vk = [0x77, 0x78, 0x79, 0x76, 0x75].into_iter().find(|v| !k.iter().any(|x| x.vk == *v))?;
+        let all = crate::ui::LENGTHS.iter().map(|l| l.0);
+        let free: Vec<u32> = all.filter(|l| !k.iter().any(|x| x.seconds == *l)).collect();
+        let seconds = free.iter().find(|l| **l > self.longest()).or(free.first()).copied()?;
+        Some(Key { vk, mods: 0, seconds })
+    }
+
+    /// Give key `i` a new button. When another key has it, the two change places.
+    pub fn set_key(&mut self, i: usize, vk: u32, mods: u32) {
+        let mut k = self.keys();
+        let Some(old) = k.get(i).copied() else { return };
+        if let Some(other) = k.iter_mut().find(|x| (x.vk, x.mods) == (vk, mods)) {
+            (other.vk, other.mods) = (old.vk, old.mods);
+        }
+        (k[i].vk, k[i].mods) = (vk, mods);
+        self.set_keys(k);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_names() {
+        let t = SYSTEMTIME { wYear: 2026, wMonth: 12, wDay: 21, wHour: 9, wMinute: 5, wSecond: 7, ..Default::default() };
+        assert_eq!(clip_name(NAME, Some("Counter-Strike: Global Offensive"), t, 0), "Counter-Strike Global Offensive 2026-12-21 09-05-07");
+        assert_eq!(clip_name("{game}", None, t, 0), "Desktop");
+        assert_eq!(clip_name("?? ", None, t, 0), "OpenClip 2026-12-21 09-05-07");
+        assert_eq!(clip_name("a/b  {time}.", None, t, 0), "ab 09-05-07");
+        // The library finds the game in front of each form of the date.
+        for (i, want) in ["2026-12-21", "21-12-2026", "12-21-2026", "20261221"].into_iter().enumerate() {
+            let n = clip_name(NAME, Some("Counter-Strike 2"), t, i as u32);
+            assert_eq!(n, format!("Counter-Strike 2 {want} 09-05-07"));
+            assert_eq!(crate::games::bare(&n).as_deref(), Some("Counter-Strike 2"), "{n}");
+        }
+        assert_eq!(name_parts("{game}"), (String::new(), [true, false, false]));
+        assert_eq!(name_parts("My  clip {time} x{date}"), ("My clip x".into(), [false, true, true]));
+        assert_eq!(name_pattern("My: clip", [true, false, true]), "My clip {game} {time}");
+        assert_eq!(name_pattern("", [false; 3]), "");
+    }
+
+    #[test]
+    fn slider_lengths() {
+        let s = stops();
+        assert!(s.windows(2).all(|w| w[0] < w[1]) && (s[0], s[s.len() - 1]) == (5, 600), "{s:?}");
+        assert!([15, 30, 60, 120, 300, 600].iter().all(|v| s.contains(v)));
+        for (i, v) in s.iter().enumerate() {
+            assert!((stop_place(*v) - i as f32 / (s.len() - 1) as f32).abs() < 0.001);
+        }
+        assert!(stop_place(95) > stop_place(90) && stop_place(95) < stop_place(105));
+    }
+
+    #[test]
+    fn typed_lengths() {
+        for (t, want) in [("45", 45), (" 45 s", 45), ("45sec", 45), ("1:30", 90), ("2 min", 120), ("1.5 min", 90), ("1,5m", 90), ("10:00", 600), ("5", 5), ("3", 5), ("601", 600), ("11 min", 600)] {
+            assert_eq!(parse_length(t), Some(want), "{t}");
+        }
+        for t in ["", "1:75", "2 h", "abc", "-5", ":", "nan", "inf"] {
+            assert_eq!(parse_length(t), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn several_keys() {
+        let mut s = Settings { clip_seconds: 30, ..Default::default() };
+        let k = s.next_key().unwrap();
+        assert_eq!(k, Key { vk: 0x78, mods: 0, seconds: 60 });
+        s.set_keys([s.keys(), vec![k]].concat());
+        assert_eq!((s.clip_seconds, s.longest(), s.keys().len()), (30, 60, 2));
+        // The same button on two keys is not possible: they change places.
+        s.set_key(1, 0x77, 0);
+        assert_eq!(s.keys().iter().map(|k| k.vk).collect::<Vec<_>>(), [0x78, 0x77]);
+        s.set_key(0, 0x41, 2);
+        assert_eq!(s.hotkey_name(), "Ctrl+A");
+        while let Some(k) = s.next_key() {
+            s.more.push(k);
+        }
+        assert_eq!(s.keys().len(), KEYS);
+        // The first key goes away: the second takes its place.
+        let rest = s.keys()[1..].to_vec();
+        s.set_keys(rest.clone());
+        assert_eq!(s.keys(), rest);
+        s.set_keys(vec![]);
+        assert_eq!(s.keys(), rest);
+    }
+}

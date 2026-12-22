@@ -1,0 +1,57 @@
+# Builds and tests each push. A tag like v0.1.0 also makes a release with the program.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["**.md", "docs/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test
+        # dev_adapter measures the speed of a real graphics card. This computer has none.
+        run: cargo test --release --locked -- --skip dev_adapter
+      - name: Build
+        run: cargo build --release --locked
+      - name: Check that the program needs no other files
+        shell: bash
+        run: |
+          if grep -aqi "vcruntime140" target/release/openclip.exe; then echo "needs vcruntime140.dll"; exit 1; fi
+          ls -l target/release/openclip.exe
+      - name: Put the files together
+        shell: bash
+        run: |
+          mkdir out
+          cp target/release/openclip.exe out/
+          { echo "OpenClip"; echo; cat LICENSE; echo; echo; echo "Font: Funnel Display"; echo; cat docs/funnel-display-license.txt; echo; echo; echo "Icons: Tabler Icons"; echo; cat docs/tabler-license.txt; } > out/licenses.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openclip
+          path: out
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: openclip
+          path: out
+      - name: The tag and Cargo.toml have the same version
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" out/openclip.exe out/licenses.txt --verify-tag --title "OpenClip ${GITHUB_REF_NAME#v}" --notes-file "docs/releases/$GITHUB_REF_NAME.md"

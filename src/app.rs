@@ -1,0 +1,805 @@
+//! The background program: a tray icon, a small menu and the hotkey.
+//! It has no window on screen. The settings window is a separate process,
+//! so it costs no RAM while it is closed.
+
+use crate::recorder::{self, Config, Shared, STATE_RECORDING, WM_APP_SAVED};
+use crate::settings::Settings;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::*;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const WM_APP_TRAY: u32 = WM_APP + 1;
+/// The settings window posts this after it changed `openclip.ini`.
+pub const WM_APP_RELOAD: u32 = WM_APP + 3;
+/// The settings window asks for the state. The answer is 1 + the recorder state.
+pub const WM_APP_STATUS: u32 = WM_APP + 4;
+/// The settings window asks for a save.
+pub const WM_APP_SAVE: u32 = WM_APP + 5;
+/// The window pauses the recorder, or lets it go on.
+pub const WM_APP_PAUSE: u32 = WM_APP + 6;
+/// To the window: 0 = clip not saved, 1 = saved, 2 = a save starts, 3 = another state, 4 = there is a new version.
+pub const WM_APP_EVENT: u32 = WM_APP + 7;
+/// The tray menu asks for one of the `CMD_` numbers.
+pub const WM_APP_COMMAND: u32 = WM_APP + 8;
+/// Questions of the window. All answers are one more than the value. 0 = an older recorder that does not know.
+/// wParam: 1 = ms in the buffer, 2 = the keys that another program has (one bit for each), 3 = KB of a clip.
+pub const WM_APP_INFO: u32 = WM_APP + 9;
+pub const WINDOW_CLASS: PCWSTR = w!("openclip_main");
+pub const UI_CLASS: PCWSTR = w!("openclip_ui");
+/// The answer to `WM_APP_STATUS` while the recorder is paused.
+pub const PAUSED: isize = 4;
+
+pub const CMD_SAVE: usize = 1;
+pub const CMD_FOLDER: usize = 2;
+pub const CMD_SETTINGS: usize = 3;
+pub const CMD_AUTOSTART: usize = 5;
+pub const CMD_QUIT: usize = 6;
+pub const CMD_PAUSE: usize = 7;
+/// The helper found the picture of a game.
+pub const CMD_COVER: usize = 8;
+/// To a window that asks with `WM_APP_INFO` 4 and its handle: the technical values as text, in `WM_COPYDATA`.
+pub const DATA_STATS: usize = 0x0c11;
+
+const TIMER_STATE: usize = 1;
+/// One second after another window came to the front.
+const TIMER_FRONT: usize = 4;
+const TIMER_FLASH: usize = 2;
+/// One minute after the start, then once per day.
+const TIMER_UPDATE: usize = 3;
+
+/// The icons in the program file. The numbers are the order in `build.rs`.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mark {
+    /// The logo, for the window.
+    App = 1,
+    /// White: recording.
+    On = 2,
+    /// Grey: not recording.
+    Off = 3,
+    /// Grey with pause bars in place of the triangle.
+    Paused = 4,
+    /// On a white tile: a clip was saved.
+    Saved = 5,
+}
+
+struct App {
+    hwnd: HWND,
+    settings: Settings,
+    shared: Arc<Shared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    icon: HICON,
+    icon_mark: Option<Mark>,
+    /// The icon and the text that Explorer has now.
+    sent: Option<(Mark, String)>,
+    flash: bool,
+    /// The recorder is stopped by the user. It needs no work and no buffer then.
+    paused: bool,
+    /// Keys that another program has: one bit for each key.
+    keys_bad: u32,
+    guard: recorder::Guard,
+    last_saved: String,
+    taskbar_created: u32,
+    watch: crate::games::Watch,
+    follow: crate::screens::Follow,
+    /// The name of the screen that the user chose. None = automatic.
+    chosen: Option<String>,
+    /// The name of the screen that is recorded. Empty = the main screen.
+    screen_now: String,
+    /// The size of the screen when the recorder started. The clips have this size.
+    sized: Option<(i32, i32)>,
+    /// The last game that got its own picture size.
+    sized_for: isize,
+    /// Ends the thread that looks at the mouse buttons.
+    mouse: Option<Arc<AtomicBool>>,
+    discord: Option<crate::discord::Status>,
+    /// What Discord shows now, and the games whose picture is not known.
+    playing: Option<crate::discord::Playing>,
+    no_cover: Vec<String>,
+}
+
+static mut APP: *mut App = std::ptr::null_mut();
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub unsafe fn load_icon(mark: Mark, n: i32) -> HICON {
+    let exe = GetModuleHandleW(None).unwrap_or_default();
+    LoadImageW(exe, PCWSTR(mark as usize as *const u16), IMAGE_ICON, n, n, LR_DEFAULTCOLOR).map(|h| HICON(h.0)).unwrap_or_default()
+}
+
+/// Show a popup. It is its own process and gone after some seconds, so the recorder needs no drawing code in RAM.
+fn popup(kind: &str, what: Option<&std::ffi::OsStr>) {
+    if let Ok(exe) = std::env::current_exe() {
+        let mut c = std::process::Command::new(exe);
+        c.arg("--toast").arg(kind);
+        unsafe {
+            if !APP.is_null() {
+                let app = &*APP;
+                c.env(crate::toast::SCREEN, app.shared.screen.lock().unwrap().as_str());
+            }
+        }
+        if let Some(p) = what {
+            c.arg(p);
+        }
+        let _ = c.spawn();
+    }
+}
+
+/// Tell the window, when it is open.
+unsafe fn tell(what: usize) {
+    if let Ok(h) = FindWindowW(UI_CLASS, None) {
+        let _ = PostMessageW(h, WM_APP_EVENT, WPARAM(what), LPARAM(0));
+    }
+}
+
+const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+/// Not "OpenClip": the older program in the `clip` project uses that name, and names here ignore upper case.
+const RUN_NAME: PCWSTR = w!("OpenClip Recorder");
+
+pub unsafe fn autostart_is_on() -> bool {
+    let mut key = HKEY::default();
+    if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_QUERY_VALUE, &mut key).is_err() {
+        return false;
+    }
+    let on = RegQueryValueExW(key, RUN_NAME, None, None, None, None).is_ok();
+    let _ = RegCloseKey(key);
+    on
+}
+
+pub unsafe fn set_autostart(on: bool) {
+    let mut key = HKEY::default();
+    if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &mut key).is_err() {
+        return;
+    }
+    if on {
+        let exe = std::env::current_exe().unwrap_or_default();
+        let value = wide(&format!("\"{}\"", exe.display()));
+        let bytes = std::slice::from_raw_parts(value.as_ptr() as *const u8, value.len() * 2);
+        let _ = RegSetValueExW(key, RUN_NAME, 0, REG_SZ, Some(bytes));
+    } else {
+        let _ = RegDeleteValueW(key, RUN_NAME);
+    }
+    let _ = RegCloseKey(key);
+}
+
+impl App {
+    fn config(&self) -> Config {
+        let s = &self.settings;
+        Config {
+            fps: s.fps,
+            clip_seconds: s.longest(),
+            rc: crate::encoder::RateControl::Quality(s.quality),
+            quality: Some(s.quality),
+            height: s.height,
+            folder: s.folder.clone(),
+            desktop_audio: s.desktop_audio,
+            mic: s.mic,
+            sound_device: s.sound_device.clone(),
+            mic_device: s.mic_device.clone(),
+            disk: s.disk,
+            test: false,
+            probe: 0,
+            trim: true,
+            no_fill: false,
+            no_direct: false,
+            no_shader: false,
+        }
+    }
+
+    fn naming(&self) -> recorder::Naming {
+        let s = &self.settings;
+        recorder::Naming { pattern: s.name.clone(), date: s.date, folders: s.folders }
+    }
+
+    /// The settings or the screens changed: which screen did the user choose?
+    /// A chosen screen that is not there now counts as "automatic".
+    unsafe fn find_screen(&mut self) {
+        let id = &self.settings.screen;
+        self.chosen = if id.is_empty() { None } else { crate::screens::list().into_iter().find(|s| s.id == *id).map(|s| s.name) };
+    }
+
+    /// Record the right screen. The replay goes on, and the picture keeps its size.
+    /// Only a new game on a screen with another size starts the recorder again, so its clips are sharp.
+    /// `sure`: see `Follow::look`.
+    unsafe fn aim(&mut self, sure: bool) {
+        let game = self.watch.playing.as_ref().map_or(0, |g| g.window);
+        let auto = self.follow.look(self.watch.front(), game, sure);
+        let want = self.chosen.clone().unwrap_or(auto);
+        if want.is_empty() || want == self.screen_now {
+            return;
+        }
+        let size = |n: &str| crate::screens::list().iter().find(|s| s.name == n).map(|s| (s.at.2, s.at.3));
+        let new_game = game != 0 && game != self.sized_for;
+        let other = self.sized != size(&want);
+        self.screen_now = want;
+        if other && (new_game || self.chosen.is_some()) && !self.paused {
+            self.stop_recorder();
+            self.start_recorder();
+        } else {
+            *self.shared.screen.lock().unwrap() = self.screen_now.clone();
+            self.shared.screen_nr.fetch_add(1, Ordering::Relaxed);
+        }
+        self.sized_for = game;
+    }
+
+    /// The mouse buttons are not possible with `RegisterHotKey`. A hook would slow down each mouse move of a game.
+    /// So a small thread looks 60 times per second if a button is down. It runs only when a key needs it.
+    unsafe fn watch_mouse(&mut self) {
+        if let Some(q) = self.mouse.take() {
+            q.store(true, Ordering::Relaxed);
+        }
+        let keys: Vec<(usize, crate::settings::Key)> = self.settings.keys().into_iter().enumerate().filter(|k| k.1.is_mouse()).collect();
+        if keys.is_empty() {
+            return;
+        }
+        let quit = Arc::new(AtomicBool::new(false));
+        self.mouse = Some(quit.clone());
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            // The user can still hold the button that they chose just now.
+            let mut was = vec![true; keys.len()];
+            while !quit.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                for ((i, k), was) in keys.iter().zip(&mut was) {
+                    let down = |vk: u32| unsafe { GetAsyncKeyState(vk as i32) } < 0;
+                    let now = down(k.vk);
+                    if now && !std::mem::replace(was, now) {
+                        let mods = down(0x12) as u32 | (down(0x11) as u32) << 1 | (down(0x10) as u32) << 2 | ((down(0x5b) || down(0x5c)) as u32) << 3;
+                        if mods == k.mods {
+                            let _ = unsafe { PostMessageW(HWND(hwnd as *mut _), WM_HOTKEY, WPARAM(i + 1), LPARAM(0)) };
+                        }
+                    }
+                    *was = now;
+                }
+            }
+        });
+    }
+
+    /// Tell Discord which game runs. Only while OpenClip records.
+    unsafe fn tell_discord(&mut self) {
+        if !self.settings.discord {
+            (self.discord, self.playing) = (None, None);
+            return;
+        }
+        let game = self.watch.playing.clone().filter(|_| !self.paused);
+        let new = game.map(|g| {
+            // The same game as before: its picture is known.
+            let known = self.playing.as_ref().filter(|p| p.game == g.name && !p.cover.is_empty()).map(|p| p.cover.clone());
+            let asked = self.no_cover.contains(&g.name);
+            let cover = known.or_else(|| if asked { None } else { crate::discord::cover(&g.name) }).unwrap_or_default();
+            if cover.is_empty() && !asked {
+                self.no_cover.push(g.name.clone());
+                crate::ui::open_window(&["--cover".to_string(), g.name.clone(), g.exe.clone()]);
+            }
+            crate::discord::Playing { game: g.name, since: g.since, cover }
+        });
+        if new != self.playing {
+            self.playing = new;
+            self.discord.get_or_insert_with(crate::discord::Status::new).show(self.playing.clone());
+        }
+    }
+
+    /// The technical values, one in each line.
+    unsafe fn stats(&self) -> String {
+        use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2};
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let s = self.shared.stats.lock().unwrap().clone();
+        let me = GetCurrentProcess();
+        let mut m = PROCESS_MEMORY_COUNTERS_EX2::default();
+        let _ = K32GetProcessMemoryInfo(me, &mut m as *mut _ as *mut PROCESS_MEMORY_COUNTERS, std::mem::size_of_val(&m) as u32);
+        let mut t = [FILETIME::default(); 4];
+        let [a, b, c, d] = &mut t;
+        let _ = GetProcessTimes(me, a, b, c, d);
+        let ms = |f: &FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) / 10_000;
+        format!(
+            "screen={}\nsrc_w={}\nsrc_h={}\nhz={:.0}\nw={}\nh={}\nfps={}\nencoder={}\nconversion={}\nlimit={}\nms={}\nframes={}\nlate={}\nimages={}\nencoded={}\nbytes={}\nring={}\nram={}\ndisk={}\nlost={}\nsound={}\ntracks={}\nsound_device={}\nmic_device={}\nopens={}\njumps={}\nsaved_ms={}\nsaved_bytes={}\nprivate={}\nworking={}\ncpu_ms={}\nfails={}",
+            s.screen, s.source.0, s.source.1, s.source.2, s.video.0, s.video.1, s.video.2, s.encoder, s.conversion, s.limit, s.ms, s.frames, s.late, s.images, s.encoded, s.bytes,
+            s.ring, s.ram, s.disk as u32, s.lost, s.sound, s.tracks, s.devices[0], s.devices[1], s.opens, s.jumps, s.saved.0, s.saved.1,
+            m.PrivateUsage, m.PrivateWorkingSetSize, ms(&t[2]) + ms(&t[3]), self.shared.fails.load(Ordering::Relaxed)
+        )
+    }
+
+    fn start_recorder(&mut self) {
+        self.shared = Shared::new();
+        self.shared.notify.store(self.hwnd.0 as isize, Ordering::Relaxed);
+        *self.shared.name.lock().unwrap() = self.naming();
+        *self.shared.screen.lock().unwrap() = self.screen_now.clone();
+        self.shared.mic_volume.store(self.settings.mic_volume, Ordering::Relaxed);
+        // The main screen has its left upper corner at 0, 0.
+        let now = &self.screen_now;
+        self.sized = crate::screens::list().iter().find(|s| if now.is_empty() { (s.at.0, s.at.1) == (0, 0) } else { s.name == *now }).map(|s| (s.at.2, s.at.3));
+        self.guard = Default::default();
+        let (cfg, shared) = (self.config(), self.shared.clone());
+        self.thread = Some(std::thread::spawn(move || recorder::run(cfg, shared)));
+    }
+
+    /// Which game is in front? Every two seconds, for the length of the buffer.
+    unsafe fn look(&mut self) {
+        self.watch.look(self.settings.longest() as usize / 2);
+        self.aim(false);
+        self.tell_discord();
+    }
+
+    /// Save a clip with the length of key `i`.
+    unsafe fn save(&mut self, i: usize) {
+        let Some(k) = self.settings.keys().get(i).copied() else { return };
+        if self.paused {
+            return;
+        }
+        tell(2);
+        self.look();
+        *self.shared.game.lock().unwrap() = self.watch.game(k.seconds as usize / 2);
+        self.shared.save.fetch_max(k.seconds, Ordering::Relaxed);
+    }
+
+    /// Does the recorder still work? If not, tell the user and start it again.
+    unsafe fn check(&mut self) {
+        if self.paused {
+            return;
+        }
+        let s = &self.shared;
+        // A thread that is gone has no beat, so this finds it too.
+        let (state, fails, beat) = (s.state.load(Ordering::Relaxed), s.fails.load(Ordering::Relaxed), s.beat.load(Ordering::Relaxed));
+        match self.guard.look(state, fails, beat) {
+            Some(recorder::Alarm::Stopped) => popup("stopped", None),
+            Some(recorder::Alarm::Again) => popup("again", None),
+            Some(recorder::Alarm::Hangs) => {
+                popup("stopped", None);
+                // Do not wait for a thread that hangs. It ends by itself when its call comes back.
+                self.shared.quit.store(true, Ordering::Relaxed);
+                self.thread = None;
+                let guard = std::mem::take(&mut self.guard);
+                self.start_recorder();
+                self.guard = guard;
+            }
+            None => return,
+        }
+        tell(3);
+    }
+
+    /// Stop the recorder and free its buffer, or start it again.
+    unsafe fn pause(&mut self) {
+        self.paused = !self.paused;
+        if self.paused {
+            self.stop_recorder();
+        } else {
+            self.start_recorder();
+        }
+        self.tray(NIM_MODIFY);
+        tell(3);
+    }
+
+    fn stop_recorder(&mut self) {
+        self.shared.quit.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+
+    /// Take the keys in the bits of `which`. The number of a key is its place + 1.
+    unsafe fn register_keys(&mut self, which: u32) {
+        for (i, k) in self.settings.keys().iter().enumerate().filter(|k| which >> k.0 & 1 == 1) {
+            let ok = k.is_mouse() || RegisterHotKey(self.hwnd, i as i32 + 1, HOT_KEY_MODIFIERS(k.mods) | MOD_NOREPEAT, k.vk).is_ok();
+            self.keys_bad = self.keys_bad & !(1 << i) | (!ok as u32) << i;
+        }
+    }
+
+    /// Tell which key does not work.
+    fn key_alarm(&self) {
+        if let Some(k) = self.settings.keys().get(self.keys_bad.trailing_zeros() as usize) {
+            popup("hotkey", Some(k.name().as_ref()));
+        }
+    }
+
+    unsafe fn tray(&mut self, action: NOTIFY_ICON_MESSAGE) {
+        let recording = !self.paused && self.shared.state.load(Ordering::Relaxed) == STATE_RECORDING;
+        let mark = if self.flash {
+            Mark::Saved
+        } else if recording {
+            Mark::On
+        } else if self.paused {
+            Mark::Paused
+        } else {
+            Mark::Off
+        };
+        if self.icon_mark != Some(mark) {
+            let old = self.icon;
+            self.icon = load_icon(mark, GetSystemMetrics(SM_CXSMICON));
+            self.icon_mark = Some(mark);
+            if !old.is_invalid() {
+                let _ = DestroyIcon(old);
+            }
+        }
+        let mut tip = format!(
+            "OpenClip: {}. {} saves a clip.",
+            if recording { "recording" } else if self.paused { "paused" } else { "not recording" },
+            self.settings.hotkey_name()
+        );
+        if !self.last_saved.is_empty() {
+            tip.push_str(&format!(" Last clip: {}", self.last_saved));
+        }
+        // This runs every 2 s. The call goes to Explorer, so send only what is new.
+        let new = Some((mark, tip.clone()));
+        if action == NIM_MODIFY && self.sent == new {
+            return;
+        }
+        let mut d = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: 1,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_APP_TRAY,
+            hIcon: self.icon,
+            ..Default::default()
+        };
+        for (i, c) in tip.encode_utf16().take(127).enumerate() {
+            d.szTip[i] = c;
+        }
+        self.sent = new.filter(|_| Shell_NotifyIconW(action, &d).as_bool());
+    }
+
+    /// The menu is its own process, like the popups. So the recorder needs no drawing code in RAM.
+    unsafe fn menu(&mut self) {
+        if let Ok(exe) = std::env::current_exe() {
+            // The menu must get the keyboard, and it closes when the user clicks somewhere else.
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = std::process::Command::new(exe).arg("--tray").spawn();
+        }
+    }
+
+    unsafe fn open(&self, target: &std::path::Path) {
+        let t = wide(&target.display().to_string());
+        ShellExecuteW(self.hwnd, w!("open"), PCWSTR(t.as_ptr()), None, None, SW_SHOWNORMAL);
+    }
+
+    unsafe fn command(&mut self, cmd: usize) {
+        match cmd {
+            CMD_SAVE => self.save(0),
+            CMD_FOLDER => {
+                let _ = std::fs::create_dir_all(&self.settings.folder);
+                self.open(&self.settings.folder);
+            }
+            CMD_SETTINGS => {
+                // The window is its own process. It is gone when the user closes it.
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).arg("--ui").spawn();
+                }
+            }
+            CMD_AUTOSTART => set_autostart(!autostart_is_on()),
+            CMD_PAUSE => self.pause(),
+            CMD_COVER => {
+                self.no_cover.clear();
+                self.tell_discord();
+            }
+            CMD_QUIT => {
+                // The icon goes at once: the recorder may need a moment to finish a clip.
+                self.tray(NIM_DELETE);
+                // The window is its own process. "Quit" means the whole program.
+                if let Ok(h) = FindWindowW(UI_CLASS, None) {
+                    let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                let _ = DestroyWindow(self.hwnd);
+            }
+            _ => {}
+        }
+    }
+
+    /// Read `openclip.ini` again. Start the recorder again only when a recorder setting changed.
+    unsafe fn reload(&mut self) {
+        let new = Settings::load();
+        if new == self.settings {
+            return;
+        }
+        let old = std::mem::replace(&mut self.settings, new);
+        let names = |s: &Settings| s.keys().iter().map(|k| (k.vk, k.mods)).collect::<Vec<_>>();
+        if old.screen != self.settings.screen {
+            self.find_screen();
+        }
+        if names(&old) != names(&self.settings) {
+            for i in 0..old.keys().len() {
+                let _ = UnregisterHotKey(self.hwnd, i as i32 + 1);
+            }
+            self.keys_bad = 0;
+            self.register_keys(u32::MAX);
+            self.watch_mouse();
+            self.key_alarm();
+        }
+        let mut a = old.clone();
+        a.popup = self.settings.popup;
+        a.sound = self.settings.sound;
+        a.volume = self.settings.volume;
+        a.mic_volume = self.settings.mic_volume;
+        self.shared.mic_volume.store(a.mic_volume, Ordering::Relaxed);
+        a.updates = self.settings.updates;
+        a.told = self.settings.told.clone();
+        a.sort = self.settings.sort;
+        a.column = self.settings.column;
+        a.name = self.settings.name.clone();
+        (a.date, a.folders, a.corner, a.discord) = (self.settings.date, self.settings.folders, self.settings.corner, self.settings.discord);
+        a.screen = self.settings.screen.clone();
+        a.games = self.settings.games.clone();
+        self.watch.set_own(&a.games);
+        *self.shared.name.lock().unwrap() = self.naming();
+        // The buffer depends only on the longest clip.
+        let same = a.longest() == self.settings.longest();
+        a.set_keys(self.settings.keys());
+        if (a != self.settings || !same) && !self.paused {
+            self.stop_recorder();
+            self.start_recorder();
+        }
+        self.watch.see();
+        self.aim(true);
+        self.tell_discord();
+        self.tray(NIM_MODIFY);
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if APP.is_null() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    let app = &mut *APP;
+    match msg {
+        WM_HOTKEY => app.save(wp.0.wrapping_sub(1)),
+        WM_APP_TRAY => match lp.0 as u32 {
+            WM_RBUTTONUP | WM_CONTEXTMENU => app.menu(),
+            WM_LBUTTONUP | WM_LBUTTONDBLCLK => app.command(CMD_SETTINGS),
+            _ => {}
+        },
+        WM_APP_SAVED => {
+            tell(wp.0.min(1));
+            if wp.0 == 1 {
+                let t = windows::Win32::System::SystemInformation::GetLocalTime();
+                app.last_saved = format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond);
+                // The icon is a full disc for a moment: the clip is on the disk.
+                app.flash = true;
+                SetTimer(hwnd, TIMER_FLASH, 1500, None);
+            }
+            app.tray(NIM_MODIFY);
+            // The popup process also plays the sound.
+            if app.settings.popup || app.settings.sound {
+                let path = app.shared.last.lock().unwrap().clone();
+                match path {
+                    Some(p) if wp.0 == 1 => popup("saved", Some(p.as_os_str())),
+                    _ => popup("failed", None),
+                }
+            }
+        }
+        WM_APP_RELOAD => app.reload(),
+        WM_APP_PAUSE => app.pause(),
+        WM_APP_COMMAND => app.command(wp.0),
+        WM_APP_STATUS if app.paused => return LRESULT(PAUSED),
+        WM_APP_STATUS => return LRESULT(1 + app.shared.state.load(Ordering::Relaxed) as isize),
+        WM_APP_INFO => {
+            let v = match wp.0 {
+                1 => app.shared.filled.load(Ordering::Relaxed),
+                2 => app.keys_bad,
+                3 => app.shared.size.load(Ordering::Relaxed),
+                4 => {
+                    let t = app.stats();
+                    let d = windows::Win32::System::DataExchange::COPYDATASTRUCT { dwData: DATA_STATS, cbData: t.len() as u32, lpData: t.as_ptr() as *mut _ };
+                    // The window can hang. The recorder must not wait for it.
+                    SendMessageTimeoutW(HWND(lp.0 as *mut _), WM_COPYDATA, WPARAM(hwnd.0 as usize), LPARAM(&d as *const _ as isize), SMTO_ABORTIFHUNG, 200, None);
+                    0
+                }
+                _ => return LRESULT(0),
+            };
+            return LRESULT(v as isize + 1);
+        }
+        WM_APP_SAVE => app.save(0),
+        // A screen is new, gone or turned.
+        WM_DISPLAYCHANGE => {
+            app.find_screen();
+            app.aim(false);
+        }
+        WM_TIMER if wp.0 == TIMER_UPDATE => {
+            SetTimer(hwnd, TIMER_UPDATE, 24 * 3600 * 1000, None);
+            if app.settings.updates {
+                // Its own process: the recorder needs no network code in RAM.
+                crate::ui::open_window(&["--update".to_string()]);
+            }
+        }
+        WM_TIMER if wp.0 == TIMER_FRONT => {
+            let _ = KillTimer(hwnd, TIMER_FRONT);
+            app.watch.see();
+            app.aim(true);
+            app.tell_discord();
+        }
+        WM_TIMER => {
+            if wp.0 == TIMER_FLASH {
+                app.flash = false;
+                let _ = KillTimer(hwnd, TIMER_FLASH);
+            } else {
+                app.look();
+                // The other program may be gone now.
+                let bad = app.keys_bad;
+                app.register_keys(bad);
+                if app.keys_bad != bad {
+                    tell(3);
+                }
+                app.check();
+            }
+            app.tray(NIM_MODIFY);
+        }
+        WM_DESTROY => {
+            app.stop_recorder();
+            app.tray(NIM_DELETE);
+            PostQuitMessage(0);
+        }
+        _ => {
+            // Explorer started again: put the icon back.
+            if msg == app.taskbar_created {
+                app.tray(NIM_ADD);
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+    LRESULT(0)
+}
+
+/// After a crash the recorder starts again as a new process. Not in the first minute: a program that
+/// crashes at each start must not start for ever.
+fn start_again() {
+    if crate::START.get().map_or(false, |t| t.elapsed().as_secs() > 60) {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).arg("--again").spawn();
+        }
+    }
+}
+
+unsafe extern "system" fn crashed(_: *const windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+    start_again();
+    1 // End the process without the window of Windows.
+}
+
+/// Windows tells that another window is in front, or that the user moved one.
+unsafe extern "system" fn front_changed(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    if !APP.is_null() {
+        // A new change starts the second again, so a quick pass through windows does nothing.
+        SetTimer((*APP).hwnd, TIMER_FRONT, 1000, None);
+    }
+}
+
+/// `again` = the program before this one crashed. `paused` = it was paused before an update.
+pub fn run(again: bool, paused: bool) {
+    // The code of the graphics driver runs in this process too. Its faults come to `crashed`.
+    std::panic::set_hook(Box::new(|e| {
+        eprintln!("{e}");
+        start_again();
+        std::process::exit(1);
+    }));
+    unsafe {
+        windows::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(Some(crashed));
+        // Only one OpenClip can record at a time.
+        let mutex = CreateMutexW(None, true, w!("openclip_single_instance"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            // After "Quit", the old program needs a moment to end. "Start" must work in that moment too.
+            let ends = FindWindowW(WINDOW_CLASS, None).is_err();
+            let wait = mutex.as_ref().map_or(WAIT_FAILED, |m| WaitForSingleObject(*m, if ends || again { 8000 } else { 0 }));
+            if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+                return;
+            }
+        }
+        let settings = Settings::load();
+        if !Settings::path().exists() {
+            let _ = settings.save();
+        }
+        let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let class = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance, lpszClassName: WINDOW_CLASS, ..Default::default() };
+        RegisterClassW(&class);
+        let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), WINDOW_CLASS, w!("OpenClip"), WS_OVERLAPPED, 0, 0, 0, 0, None, None, instance, None)
+        else {
+            return;
+        };
+        let app = Box::new(App {
+            hwnd,
+            settings,
+            shared: Shared::new(),
+            thread: None,
+            icon: HICON::default(),
+            icon_mark: None,
+            sent: None,
+            flash: false,
+            paused,
+            keys_bad: 0,
+            guard: Default::default(),
+            last_saved: String::new(),
+            taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            watch: Default::default(),
+            follow: Default::default(),
+            chosen: None,
+            screen_now: String::new(),
+            sized: None,
+            sized_for: 0,
+            mouse: None,
+            discord: None,
+            playing: None,
+            no_cover: vec![],
+        });
+        APP = Box::into_raw(app);
+        let app = &mut *APP;
+        app.watch.set_own(&app.settings.games);
+        app.find_screen();
+        let main = || crate::screens::list().into_iter().find(|s| (s.at.0, s.at.1) == (0, 0)).map(|s| s.name);
+        app.screen_now = app.chosen.clone().or_else(main).unwrap_or_default();
+        if !paused {
+            app.start_recorder();
+        }
+        app.tray(NIM_ADD);
+        app.register_keys(u32::MAX);
+        app.watch_mouse();
+        if app.keys_bad != 0 {
+            app.key_alarm();
+        } else if again {
+            popup("again", None);
+        } else if app.settings.popup && !paused {
+            popup("ready", None);
+        }
+        // The icon follows the recorder state.
+        // These cost nothing while nothing changes. Not one range: it would also tell each click.
+        for e in [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND] {
+            SetWinEventHook(e, e, None, Some(front_changed), 0, 0, WINEVENT_OUTOFCONTEXT);
+        }
+        SetTimer(hwnd, TIMER_STATE, 2000, None);
+        SetTimer(hwnd, TIMER_UPDATE, 60_000, None);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Measurement: what it costs to send the icon and its text to Explorer. An icon is in the tray for a moment.
+    #[test]
+    #[ignore]
+    fn tray_call_cost() {
+        unsafe {
+            let hwnd = CreateWindowExW(Default::default(), w!("STATIC"), w!(""), Default::default(), 0, 0, 0, 0, HWND_MESSAGE, None, None, None).unwrap();
+            let mut d = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                uCallbackMessage: WM_APP_TRAY,
+                hIcon: load_icon(Mark::Off, 16),
+                ..Default::default()
+            };
+            d.szTip[0] = b'x' as u16;
+            assert!(Shell_NotifyIconW(NIM_ADD, &d).as_bool());
+            let cyc = || {
+                let mut c = 0u64;
+                crate::recorder::QueryThreadCycleTime(windows::Win32::System::Threading::GetCurrentThread(), &mut c);
+                c
+            };
+            let (mut call, mut look, mut watch) = (0, 0, crate::games::Watch::default());
+            for i in 0..22 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let c = cyc();
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+                let c2 = cyc();
+                watch.look(15);
+                // The first ones load code, and an unknown program gets more looks after 2 and 5 s.
+                if i >= 12 {
+                    call += c2 - c;
+                    look += cyc() - c2;
+                }
+            }
+            let _ = Shell_NotifyIconW(NIM_DELETE, &d);
+            let _ = DestroyWindow(hwnd);
+            println!("send the icon: {} thousand cycles, look at the window in front: {}", call / 10_000, look / 10_000);
+        }
+    }
+}
