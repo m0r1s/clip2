@@ -111,6 +111,45 @@ fn to_panel(px: &[u32], w: usize, h: usize, turn: u32) -> Option<Vec<u32>> {
     (turn > 0).then(|| (0..pw * ph).map(|i| from(i % pw, i / pw)).map(|(x, y)| px[y * w + x]).collect())
 }
 
+/// A pointer pixel that inverts the screen: white without alpha. Other pixels without alpha are `[0; 4]`.
+const INVERT: [u8; 4] = [255, 255, 255, 0];
+
+/// The pointer shape of Windows as BGRA with alpha, or `INVERT`. `h` is the height of the picture.
+fn pointer_pixels(buf: &[u8], w: usize, h: usize, pitch: usize, mono: bool, masked: bool, px: &mut Vec<[u8; 4]>) {
+    px.clear();
+    px.reserve(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            px.push(if mono {
+                let bit = 0x80u8 >> (x % 8);
+                let and = buf[y * pitch + x / 8] & bit != 0;
+                let xor = buf[(y + h) * pitch + x / 8] & bit != 0;
+                match (and, xor) {
+                    (false, false) => [0, 0, 0, 255],
+                    (false, true) => [255, 255, 255, 255],
+                    (true, false) => [0; 4],
+                    (true, true) => INVERT,
+                }
+            } else {
+                let i = y * pitch + x * 4;
+                let (b, g, r, a) = (buf[i], buf[i + 1], buf[i + 2], buf[i + 3]);
+                match (masked, a) {
+                    (false, 0) => [0; 4],
+                    (false, _) => [b, g, r, a],
+                    (true, 0) => [b, g, r, 255],
+                    (true, _) if b | g | r == 0 => [0; 4],
+                    (true, _) => INVERT,
+                }
+            });
+        }
+    }
+}
+
+/// A number from 0 to 2 as a 16 bit float.
+fn half(v: f32) -> u16 {
+    if v < 6.2e-5 { 0 } else { ((v.to_bits() + 0x1000 >> 13) - (112 << 10)) as u16 }
+}
+
 /// Windows needs up to one screen picture for the next image after a release, and this time in addition.
 const HOLD_SPARE_MS: f64 = 1.8;
 
@@ -176,7 +215,7 @@ pub struct Capture {
     cur_y: i32,
     cur_visible: bool,
     shape_buf: Vec<u8>,
-    pixels: Vec<u8>,
+    pixels: Vec<[u8; 4]>,
 }
 
 impl Capture {
@@ -427,46 +466,20 @@ impl Capture {
         if w == 0 || h == 0 {
             return Ok(());
         }
-        // "Invert the screen" pixels are not possible here. Grey is visible on light and dark.
-        const INVERT: [u8; 4] = [128, 128, 128, 255];
-        let px = &mut self.pixels;
-        px.clear();
-        px.reserve(w * h * 4);
-        for y in 0..h {
-            for x in 0..w {
-                let p: [u8; 4] = if mono {
-                    let bit = 0x80u8 >> (x % 8);
-                    let and = buf[y * pitch + x / 8] & bit != 0;
-                    let xor = buf[(y + h) * pitch + x / 8] & bit != 0;
-                    match (and, xor) {
-                        (false, false) => [0, 0, 0, 255],
-                        (false, true) => [255, 255, 255, 255],
-                        (true, false) => [0, 0, 0, 0],
-                        (true, true) => INVERT,
-                    }
-                } else {
-                    let i = y * pitch + x * 4;
-                    let (b, g, r, a) = (buf[i], buf[i + 1], buf[i + 2], buf[i + 3]);
-                    if !masked {
-                        [b, g, r, a]
-                    } else if a == 0 {
-                        [b, g, r, 255]
-                    } else if b | g | r == 0 {
-                        [0, 0, 0, 0]
-                    } else {
-                        INVERT
-                    }
-                };
-                px.extend_from_slice(&p);
-            }
-        }
-        if self.cur_tex.is_none() || self.cur_w != w as i32 || self.cur_h != h as i32 {
+        pointer_pixels(buf, w, h, pitch, mono, masked, &mut self.pixels);
+        self.upload_pointer(w as i32, h as i32)
+    }
+
+    /// Give the pointer picture in `pixels` to the GPU.
+    unsafe fn upload_pointer(&mut self, w: i32, h: i32) -> Result<()> {
+        let float = self.shader.is_some();
+        if self.cur_tex.is_none() || self.cur_w != w || self.cur_h != h {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: w as u32,
                 Height: h as u32,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Format: if float { DXGI_FORMAT_R16G16B16A16_FLOAT } else { DXGI_FORMAT_B8G8R8A8_UNORM },
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
@@ -475,26 +488,33 @@ impl Capture {
             let mut t = None;
             self.device.CreateTexture2D(&desc, None, Some(&mut t))?;
             self.cur_tex = t;
-            self.cur_w = w as i32;
-            self.cur_h = h as i32;
+            self.cur_w = w;
+            self.cur_h = h;
             self.make_cursor_view()?;
         }
-        self.upload_pointer();
-        Ok(())
-    }
-
-    unsafe fn upload_pointer(&self) {
-        let Some(t) = self.cur_tex.as_ref() else { return };
-        let mut px = std::borrow::Cow::from(&self.pixels);
-        if self.shader.is_some() {
-            // The shader needs colours that are already multiplied with the alpha.
-            for p in px.to_mut().chunks_exact_mut(4) {
-                for i in 0..3 {
-                    p[i] = ((p[i] as u32 * p[3] as u32 + 127) / 255) as u8;
-                }
-            }
+        let t = self.cur_tex.as_ref().unwrap();
+        if float {
+            // The shader calculates `screen * (1 - alpha) + colour`, with a colour that is already multiplied with
+            // the alpha. So alpha 2 and white give `1 - screen`: the inverted screen. This also stays right between
+            // two pixels, for a smaller picture.
+            let px: Vec<[u16; 4]> = self
+                .pixels
+                .iter()
+                .map(|p| match *p {
+                    INVERT => [1.0, 1.0, 1.0, 2.0].map(half),
+                    [b, g, r, a] => {
+                        let a = a as f32 / 255.0;
+                        [r as f32 / 255.0 * a, g as f32 / 255.0 * a, b as f32 / 255.0 * a, a].map(half)
+                    }
+                })
+                .collect();
+            self.context.UpdateSubresource(t, 0, None, px.as_ptr() as *const _, (w * 8) as u32, 0);
+        } else {
+            // The video processor cannot invert. Grey is visible on light and dark.
+            let px: Vec<[u8; 4]> = self.pixels.iter().map(|p| if *p == INVERT { [128, 128, 128, 255] } else { *p }).collect();
+            self.context.UpdateSubresource(t, 0, None, px.as_ptr() as *const _, (w * 4) as u32, 0);
         }
-        self.context.UpdateSubresource(t, 0, None, px.as_ptr() as *const _, (self.cur_w * 4) as u32, 0);
+        Ok(())
     }
 
     pub fn method(&self) -> String {
@@ -743,8 +763,12 @@ impl Capture {
                 // This GPU cannot draw into NV12. Use the video processor from now on.
                 self.shader = None;
                 self.keep = false;
+                // The pointer needs another format there.
+                let had = self.cur_tex.take().is_some();
                 self.make_processor()?;
-                self.upload_pointer();
+                if had {
+                    self.upload_pointer(self.cur_w, self.cur_h)?;
+                }
             }
             self.convert_with_processor(target)
         }
@@ -952,6 +976,22 @@ impl Capture {
 mod tests {
     use super::*;
 
+    #[test]
+    fn pointer_shapes() {
+        let mut px = vec![];
+        // One bit per pixel: first the "keep the screen" mask, then the "invert" mask.
+        pointer_pixels(&[0b0011_0000, 0b0101_0000], 4, 1, 1, true, false, &mut px);
+        assert_eq!(px, [[0, 0, 0, 255], [255; 4], [0; 4], INVERT]);
+        // With a mask in the alpha: 0 = colour, 255 = invert, but black changes nothing.
+        let four = [1, 2, 3, 0, 0, 0, 0, 255, 255, 255, 255, 255];
+        pointer_pixels(&four, 3, 1, 12, false, true, &mut px);
+        assert_eq!(px, [[1, 2, 3, 255], [0; 4], INVERT]);
+        // Normal colours. White without alpha is only see-through here.
+        pointer_pixels(&[1, 2, 3, 90, 255, 255, 255, 0], 2, 1, 8, false, false, &mut px);
+        assert_eq!(px, [[1, 2, 3, 90], [0; 4]]);
+        assert_eq!([0.0, 0.5, 1.0, 2.0].map(half), [0, 0x3800, 0x3c00, 0x4000]);
+    }
+
     /// The bytes of our copy texture, as BGRA without the alpha.
     unsafe fn read(c: &Capture) -> Vec<[u8; 3]> {
         let held = c.held.as_ref().unwrap();
@@ -1056,25 +1096,27 @@ mod tests {
                         .collect();
                     c.context.UpdateSubresource(c.held.as_ref().unwrap(), 0, None, desk.as_ptr() as *const _, (w * 4) as u32, 0);
                     let (cw, ch) = (32usize, 33usize);
-                    let pointer: Vec<[u8; 4]> = (0..cw * ch).map(|i| [250, (i % cw * 8) as u8, 30, [0, 90, 180, 255][(i % cw / 5 + i / cw / 4) % 4]]).collect();
-                    c.pixels = pointer.concat();
+                    let pointer: Vec<[u8; 4]> = (0..cw * ch)
+                        .map(|i| match (i % cw / 5 + i / cw / 4) % 5 {
+                            4 => INVERT,
+                            k => [250, (i % cw * 8) as u8, 30, [0, 90, 180, 255][k]],
+                        })
+                        .collect();
+                    c.pixels = pointer.clone();
+                    c.cur_tex = None;
+                    c.cur_visible = true;
+                    c.upload_pointer(cw as i32, ch as i32).unwrap();
                     let desc = D3D11_TEXTURE2D_DESC {
-                        Width: cw as u32,
-                        Height: ch as u32,
+                        Width: c.out_w,
+                        Height: c.out_h,
                         MipLevels: 1,
                         ArraySize: 1,
-                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        Format: DXGI_FORMAT_NV12,
                         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                         Usage: D3D11_USAGE_DEFAULT,
-                        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
                         ..Default::default()
                     };
-                    let mut t = None;
-                    c.device.CreateTexture2D(&desc, None, Some(&mut t)).unwrap();
-                    (c.cur_tex, c.cur_w, c.cur_h, c.cur_visible) = (t, cw as i32, ch as i32, true);
-                    c.upload_pointer();
-                    c.make_cursor_view().unwrap();
-                    let desc = D3D11_TEXTURE2D_DESC { Width: c.out_w, Height: c.out_h, Format: DXGI_FORMAT_NV12, BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32, ..desc };
                     let mut t = None;
                     c.device.CreateTexture2D(&desc, None, Some(&mut t)).unwrap();
                     let target = t.unwrap();
@@ -1090,6 +1132,9 @@ mod tests {
                                 let (x, y) = ((i % w) as i32 - px, (i / w) as i32 - py);
                                 let d = desk[i];
                                 let p = if x >= 0 && y >= 0 && x < cw as i32 && y < ch as i32 { pointer[y as usize * cw + x as usize] } else { [0; 4] };
+                                if p == INVERT {
+                                    return [0, 1, 2].map(|k| 1.0 - d[k] as f64 / 255.0);
+                                }
                                 let a = p[3] as f64 / 255.0;
                                 [0, 1, 2].map(|k| (d[k] as f64 * (1.0 - a) + p[k] as f64 * a) / 255.0)
                             })
