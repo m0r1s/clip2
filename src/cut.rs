@@ -34,6 +34,7 @@ struct Sample {
     key: bool,
 }
 
+#[derive(Clone)]
 struct Track {
     video: bool,
     /// One of `audio::PARTS`: a separate sound that is also in the mix. Players must not play it.
@@ -647,9 +648,22 @@ pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound, player: &dyn Fn(
     tracks.retain(|t| !t.samples.is_empty());
     let mut sound = |t: &Track| {
         // Windows has its own order of the tracks. A file with one track leaves no doubt.
-        let sound = write(&mut f, &step, &ftyp, std::slice::from_ref(t), a, b).and_then(|_| pcm(&step, b - a));
+        // Windows also moves the sound in the wrong direction for an edit list. So this file starts with its first
+        // sample and has no list, and the part before `a` goes away here.
+        let early = ((a - (t.samples[0].dts as i64 - t.zero) as f64 / t.scale as f64) * RATE as f64).round() as i64;
+        let mut t = t.clone();
+        t.zero = t.samples[0].dts as i64;
+        let more = early as f64 / RATE as f64;
+        let sound = write(&mut f, &step, &ftyp, std::slice::from_ref(&t), 0.0, b - a + more).and_then(|_| pcm(&step, b - a + more));
         let _ = std::fs::remove_file(&step);
-        sound
+        sound.map(|mut v| {
+            if early > 0 {
+                v.drain(..(early as usize * 2).min(v.len()));
+            } else {
+                v.splice(0..0, std::iter::repeat(0.0).take(-early as usize * 2));
+            }
+            v
+        })
     };
     // Other levels for the parts: the mix is made again from them.
     let mut mix: Option<Vec<f32>> = None;
@@ -694,6 +708,15 @@ pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound, player: &dyn Fn(
             return Err(bad("no sound"));
         }
     }
+    // Windows reads an edit list that starts inside of the sound in the wrong direction: the sound comes late.
+    // So the sound starts with the first complete frame, and up to 21 ms before it are silent.
+    for t in tracks.iter_mut().filter(|t| !t.video && t.own.is_none()) {
+        let from = (a * t.scale as f64).round() as i64 + t.zero;
+        let keep: Vec<Sample> = t.samples.iter().filter(|s| s.dts as i64 >= from).copied().collect();
+        if !keep.is_empty() {
+            t.samples = keep;
+        }
+    }
     write(&mut f, out, &ftyp, &tracks, a, b)?;
     Ok(test)
 }
@@ -723,6 +746,12 @@ pub fn join(video: &Path, sound: Option<&Path>, out: &Path) -> io::Result<()> {
     }
     tracks.retain(|t| !t.samples.is_empty());
     write(&mut f, out, &ftyp, &tracks, 0.0, end)
+}
+
+/// OpenClip wrote this file: its picture track has that name.
+pub fn is_ours(src: &Path) -> bool {
+    let read = || index(&mut File::open(src)?);
+    read().map_or(false, |(_, t)| t.iter().any(|t| t.video && t.hdlr.windows(9).any(|w| w == b"OpenClip\0")))
 }
 
 /// Is the picture H.264?
@@ -985,6 +1014,25 @@ fn moov(tracks: &[Track], parts: &[Part], a: f64, b: f64, long: bool) -> Vec<u8>
     m
 }
 
+/// The samples of the picture and of the mix, for tests: data, keyframe, frame number. And the box with the headers.
+#[cfg(test)]
+pub fn samples(src: &Path) -> (Vec<(Vec<u8>, bool, u64)>, Vec<Vec<u8>>, Vec<u8>) {
+    let mut f = File::open(src).unwrap();
+    let (_, tracks) = index(&mut f).unwrap();
+    let mut get = |t: &Track| -> Vec<(Vec<u8>, bool, u64)> {
+        let one = t.samples[0].len as u64;
+        t.samples.iter().map(|s| {
+            let mut v = vec![0; s.size as usize];
+            f.seek(SeekFrom::Start(s.at)).unwrap();
+            f.read_exact(&mut v).unwrap();
+            (v, s.key, s.dts / one)
+        }).collect()
+    };
+    let video = tracks.iter().find(|t| t.video).unwrap();
+    let mix = tracks.iter().find(|t| !t.video && t.part.is_none());
+    (get(video), mix.map_or(vec![], |t| get(t).into_iter().map(|x| x.0).collect()), video.stsd.clone())
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -1031,10 +1079,75 @@ pub mod tests {
                 }
                 c.frame(&mut pcm, t != 2 || on(1, b * FRAME + FRAME - 1), &mut |f| frames.push(f)).unwrap();
             }
-            AudioInfo { frames, skip: 0, lead_ms: 0, bitrate: AAC_BITRATE, name: if t == 0 { "OpenClip" } else { PARTS[t - 1] } }
+            AudioInfo { frames, lead_ms: 0, bitrate: AAC_BITRATE, name: if t == 0 { "OpenClip" } else { PARTS[t - 1] } }
         }).collect();
         mp4::write(out, &VideoInfo { width: v.size.0 >> 16, height: v.size.1 >> 16, fps, sps, pps, pps2: None }, &frames, &sound).unwrap();
         len
+    }
+
+    /// Windows must play a beep at the right time in a new clip, after a cut, and with new sound.
+    #[test]
+    fn sound_at_the_right_time() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            windows::Win32::Media::MediaFoundation::MFStartup(windows::Win32::Media::MediaFoundation::MF_VERSION, windows::Win32::Media::MediaFoundation::MFSTARTUP_LITE).unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("openclip-sound-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |n: &str| dir.join(n);
+        // The first sound of Windows' reader that is not silent. The first moment of a beep is soft.
+        let beeps = |p: &Path| -> Vec<f64> {
+            let v = unsafe { crate::media::pcm(p, 0.0, 9.0) }.unwrap();
+            let (mut out, mut quiet) = (vec![], 9999);
+            for (i, x) in v.iter().step_by(2).enumerate() {
+                if x.abs() > 0.1 {
+                    if quiet > 4800 {
+                        out.push(i as f64 / RATE as f64);
+                    }
+                    quiet = 0;
+                } else {
+                    quiet += 1;
+                }
+            }
+            out
+        };
+        let near = |p: &Path, want: &[f64], by: f64| {
+            let got = beeps(p);
+            println!("{}: {got:.4?}, right is {want:.4?}", p.file_name().unwrap().to_string_lossy());
+            assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < by));
+        };
+        // 2 s with a beep at 0.5 and 1.5 s. The sound starts 7 ms after the picture.
+        let sound = |name: &'static str| {
+            let mut c = Coder::new_quiet().unwrap();
+            let mut frames = vec![];
+            for b in 0..2 * RATE / FRAME + 3 {
+                let mut pcm = [0i16; FRAME as usize * 2];
+                for i in 0..FRAME {
+                    let k = b * FRAME + i + 7 * RATE / 1000;
+                    let x = if (k % RATE - RATE / 2) as u64 <= 3000 { ((k as f32 * 0.13).sin() * 15000.0) as i16 } else { 0 };
+                    (pcm[i as usize * 2], pcm[i as usize * 2 + 1]) = (x, x);
+                }
+                c.frame(&mut pcm, true, &mut |f| frames.push(f)).unwrap();
+            }
+            AudioInfo { frames, lead_ms: 7, bitrate: AAC_BITRATE, name }
+        };
+        let clip = |p: &Path, fps: u32, count: u64, names: &[&'static str]| {
+            let sps = [0x67, 0x64, 0x00, 0x2a, 0xac, 0x2b, 0x40, 0x3c, 0x01, 0x13, 0xf2, fps as u8];
+            let frames: Vec<Frame> = (0..count).map(|i| Frame { data: vec![0, 0, 0, 1, 0x65].into(), key: i % 30 == 0, index: i }).collect();
+            mp4::write(p, &VideoInfo { width: 1920, height: 1080, fps, sps: &sps, pps: &[0x68, 0xee, 0x3c, 0x80], pps2: None }, &frames, &names.iter().map(|n| sound(n)).collect::<Vec<_>>()).unwrap();
+        };
+        let (a, b, out) = (file("a.mp4"), file("b.mp4"), file("cut.mp4"));
+        clip(&a, 60, 120, &["OpenClip"]);
+        clip(&b, 50, 101, &["OpenClip", PARTS[0], PARTS[2]]);
+        near(&a, &[0.5, 1.5], 0.002);
+        for (from, bitrate) in [(0.0, 0), (0.2, 0), (0.21, 0), (0.2, 128_000), (0.21, 128_000)] {
+            cut(&a, &out, from, 9.0, &Sound { bitrate, ..Sound::SAME }, &|_| 0.0, &mut |p, s| unsafe { crate::media::pcm(p, 0.0, s) }.map_err(|e| bad(&e.message()))).unwrap();
+            near(&out, &[0.5 - from, 1.5 - from], 0.002);
+        }
+        for f in ["a.mp4", "b.mp4", "cut.mp4"] {
+            let _ = std::fs::remove_file(file(f));
+        }
+        let _ = std::fs::remove_dir(&dir);
     }
 
     /// Decode order I P B B P B B, 10 ticks each: the cut keeps the order and the times, also with B frames.

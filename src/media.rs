@@ -6,7 +6,7 @@ use crate::gfx::Img;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::SystemTime;
 use windows::core::{implement, w, Error, Interface, Result, HRESULT, BSTR, PCWSTR, PROPVARIANT};
 use windows::Win32::Foundation::*;
@@ -313,7 +313,7 @@ pub unsafe fn trim(path: &Path, a: f64, b: f64, how: &Sound, over: bool) -> Resu
             return Err(no_video());
         }
         let time = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        if over && { recycle(&[path.to_path_buf()]); path.exists() } {
+        if over && { recycle(&[path.to_path_buf()], false); path.exists() } {
             return Err(no_video());
         }
         std::fs::rename(&tmp, &out)?;
@@ -347,7 +347,7 @@ pub unsafe fn make_cut(path: &Path, out: &Path, a: f64, b: f64, how: &Sound) -> 
 }
 
 /// The sound from `a` to `b` seconds, as 48 kHz stereo.
-unsafe fn pcm(path: &Path, a: f64, b: f64) -> Result<Vec<f32>> {
+pub unsafe fn pcm(path: &Path, a: f64, b: f64) -> Result<Vec<f32>> {
     pcm_of(path, MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, a, b)
 }
 
@@ -862,11 +862,144 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
     }
 }
 
-/// Plays one clip. Each picture is copied to memory, and the window draws it.
-pub struct Player {
+/// The player of Windows. It works from each thread.
+struct Engine {
     e: IMFMediaEngine,
     wic: IWICImagingFactory,
-    bmp: Option<(IWICBitmap, u32, u32)>,
+}
+
+unsafe impl Send for Engine {}
+unsafe impl Sync for Engine {}
+
+type Bitmap = Option<(IWICBitmap, u32, u32)>;
+
+impl Engine {
+    unsafe fn new(path: &Path, hwnd: isize, msg: u32, fx: Louder) -> Result<Engine> {
+        let f: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
+        let mut attr = None;
+        MFCreateAttributes(&mut attr, 2)?;
+        let attr = attr.unwrap();
+        let n: IMFMediaEngineNotify = Notify { hwnd, msg }.into();
+        attr.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &n)?;
+        attr.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
+        let e = f.CreateInstance(0, &attr)?;
+        let me = Engine { e, wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+        // Tests make no sound.
+        me.e.SetMuted(cfg!(test))?;
+        let fx: IMFTransform = fx.into();
+        // Without this effect the clip still plays, only not louder than 100 %.
+        let _ = me.e.cast::<IMFMediaEngineEx>().and_then(|x| x.InsertAudioEffect(&fx, true));
+        me.e.SetSource(&BSTR::from(path.display().to_string()))?;
+        Ok(me)
+    }
+    unsafe fn ready(&self) -> bool {
+        self.e.GetReadyState() >= 2
+    }
+    unsafe fn broken(&self) -> bool {
+        self.e.GetError().is_ok()
+    }
+    /// Without this call the player stands still. True: there is a new picture.
+    unsafe fn tick(&self) -> bool {
+        let mut time = 0i64;
+        // S_OK = there is a new picture, S_FALSE = there is none.
+        (Interface::vtable(&self.e).OnVideoStreamTick)(self.e.as_raw(), &mut time) == S_OK
+    }
+    unsafe fn volume(&self, percent: u32) {
+        // Tests make no sound.
+        let _ = self.e.SetMuted(cfg!(test) || percent == 0);
+        let _ = self.e.SetVolume(percent.min(100) as f64 / 100.0);
+    }
+    unsafe fn copy(&self, last: &mut Bitmap, frame: &mut Option<Img>) -> Result<()> {
+        let (mut w, mut h) = (0, 0);
+        self.e.GetNativeVideoSize(Some(&mut w), Some(&mut h))?;
+        if w == 0 || h == 0 {
+            return Err(no_video());
+        }
+        if !matches!(last, Some(b) if (b.1, b.2) == (w, h)) {
+            *last = Some((self.wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppBGRA, WICBitmapCacheOnLoad)?, w, h));
+        }
+        let bmp = &last.as_ref().unwrap().0;
+        let dst = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+        self.e.TransferVideoFrame(bmp, None, &dst, None)?;
+        // Use the memory of the last picture again.
+        let mut px = frame.take().map(|f| f.px).unwrap_or_default();
+        px.resize((w * h * 4) as usize, 0);
+        bmp.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
+        *frame = Some(Img { w, h, px });
+        Ok(())
+    }
+}
+
+/// The start of a player in its own thread. The first one of a process loads many files of Windows, and the
+/// window must not wait for the disk.
+#[derive(Default)]
+struct Start {
+    engine: OnceLock<Engine>,
+    wish: Mutex<Wish>,
+    news: Condvar,
+}
+
+/// What the window wants before the player is there.
+#[derive(Default)]
+struct Wish {
+    play: bool,
+    volume: Option<u32>,
+    quit: bool,
+    failed: bool,
+    /// The thread is at its end.
+    over: bool,
+    first: Option<Img>,
+}
+
+impl Start {
+    /// Make the player and wait for its first picture. Then the window gets both.
+    unsafe fn run(&self, path: &Path, hwnd: isize, msg: u32, fx: Louder) {
+        let quit = || self.wish.lock().unwrap().quit;
+        let mut first = None;
+        let made = if quit() { Err(no_video()) } else { Engine::new(path, hwnd, msg, fx) };
+        if let Ok(e) = &made {
+            let mut since = None;
+            // A clip can have sound but no picture. Then it does not wait for ever.
+            while !quit() && !e.broken() && since.map_or(true, |t: std::time::Instant| t.elapsed().as_millis() < 1000) {
+                if e.ready() {
+                    since.get_or_insert_with(std::time::Instant::now);
+                    if e.tick() && e.copy(&mut None, &mut first).is_ok() {
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+        }
+        let mut w = self.wish.lock().unwrap();
+        match made {
+            Ok(e) if w.quit => {
+                let _ = e.e.Shutdown();
+            }
+            Ok(e) => {
+                if let Some(v) = w.volume {
+                    e.volume(v);
+                }
+                if w.play {
+                    let _ = e.e.Play();
+                }
+                w.first = first;
+                let _ = self.engine.set(e);
+            }
+            Err(_) => w.failed = true,
+        }
+        w.over = true;
+        drop(w);
+        self.news.notify_all();
+        if hwnd != 0 {
+            let _ = PostMessageW(HWND(hwnd as *mut _), msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Plays one clip. Each picture is copied to memory, and the window draws it.
+pub struct Player {
+    start: Arc<Start>,
+    bmp: Bitmap,
     /// The last complete picture. It stays until the next one is complete.
     pub frame: Option<Img>,
     /// The jump that runs now.
@@ -884,52 +1017,60 @@ pub struct Player {
 }
 
 impl Player {
-    pub unsafe fn open(path: &Path, hwnd: HWND, msg: u32) -> Result<Player> {
-        let f: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
-        let mut attr = None;
-        MFCreateAttributes(&mut attr, 2)?;
-        let attr = attr.unwrap();
-        let n: IMFMediaEngineNotify = Notify { hwnd: hwnd.0 as isize, msg }.into();
-        attr.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &n)?;
-        attr.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
-        let e = f.CreateInstance(0, &attr)?;
-        // Tests make no sound.
-        e.SetMuted(cfg!(test))?;
+    /// Returns at once. The player tells the window with `msg` when it is ready.
+    pub fn open(path: &Path, hwnd: HWND, msg: u32) -> Player {
         let gain = Arc::new(AtomicU32::new(1000));
         let parts = Arc::new(Parts { level: [1000, 1000, 1000].map(AtomicU32::new), ..Default::default() });
         let tracks = Arc::new(Tracks::default());
         tracks.start(path);
-        let fx: IMFTransform = Louder { gain: gain.clone(), parts: parts.clone(), tracks: tracks.clone(), ty: Default::default(), held: Default::default() }.into();
-        // Without this effect the clip still plays, only not louder than 100 %.
-        let _ = e.cast::<IMFMediaEngineEx>().and_then(|x| x.InsertAudioEffect(&fx, true));
-        e.SetSource(&BSTR::from(path.display().to_string()))?;
-        Ok(Player { e, wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?, bmp: None, frame: None, to: Cell::new(None), over: Cell::new(None), next: Cell::new(None), gain, parts, tracks, path: path.to_path_buf(), loading: Cell::new(false) })
+        let start = Arc::new(Start::default());
+        let (me, file, h) = (start.clone(), path.to_path_buf(), hwnd.0 as isize);
+        let (g, p, t) = (gain.clone(), parts.clone(), tracks.clone());
+        std::thread::spawn(move || unsafe {
+            // No CoUninitialize: the player still needs COM after the end of this thread.
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            me.run(&file, h, msg, Louder { gain: g, parts: p, tracks: t, ty: Default::default(), held: Default::default() });
+        });
+        Player { start, bmp: None, frame: None, to: Cell::new(None), over: Cell::new(None), next: Cell::new(None), gain, parts, tracks, path: path.to_path_buf(), loading: Cell::new(false) }
+    }
+    fn engine(&self) -> Option<&Engine> {
+        self.start.engine.get()
+    }
+    /// End the player and wait until the file is free, also when the player is not ready yet.
+    pub fn close(self) {
+        let s = self.start.clone();
+        drop(self);
+        let w = s.wish.lock().unwrap();
+        let _ = s.news.wait_timeout_while(w, std::time::Duration::from_secs(3), |w| !w.over);
     }
     pub unsafe fn ready(&self) -> bool {
-        self.e.GetReadyState() >= 2
+        self.engine().map_or(false, |e| e.ready())
     }
     /// Windows cannot play this file.
     pub unsafe fn broken(&self) -> bool {
-        self.e.GetError().is_ok()
+        self.engine().map_or_else(|| self.start.wish.lock().unwrap().failed, |e| e.broken())
     }
     pub unsafe fn len(&self) -> f64 {
-        let d = self.e.GetDuration();
-        if d.is_finite() { d } else { 0.0 }
+        self.engine().map(|e| e.e.GetDuration()).filter(|d| d.is_finite()).unwrap_or(0.0)
     }
     /// The place in the clip. During a jump it is the place of the jump.
     pub unsafe fn pos(&self) -> f64 {
-        self.next.get().or(self.to.get()).unwrap_or_else(|| self.e.GetCurrentTime())
+        self.next.get().or(self.to.get()).or_else(|| self.engine().map(|e| e.e.GetCurrentTime())).unwrap_or(0.0)
     }
     pub unsafe fn seek(&self, t: f64) {
+        let Some(e) = self.engine().filter(|e| e.ready()) else {
+            // The length is not known yet.
+            return self.next.set(Some(t.max(0.0)));
+        };
         // A little before the end: at the end itself there is no picture.
         let t = t.min(self.len() - 0.02).max(0.0);
-        if self.to.get().is_some() || !self.ready() {
+        if self.to.get().is_some() {
             self.next.set(Some(t));
         } else {
             self.to.set(Some(t));
             self.over.set(None);
             self.tracks.go(t);
-            let _ = self.e.SetCurrentTime(t);
+            let _ = e.e.SetCurrentTime(t);
         }
     }
     /// A jump is not complete.
@@ -941,12 +1082,14 @@ impl Player {
         self.playing() || self.seeking() || (self.ready() && self.frame.is_none())
     }
     pub unsafe fn playing(&self) -> bool {
-        !self.e.IsPaused().as_bool() && !self.e.IsEnded().as_bool()
+        self.engine().map_or_else(|| self.start.wish.lock().unwrap().play, |e| !e.e.IsPaused().as_bool() && !e.e.IsEnded().as_bool())
     }
     pub unsafe fn volume(&self, percent: u32) {
-        // Tests make no sound.
-        let _ = self.e.SetMuted(cfg!(test) || percent == 0);
-        let _ = self.e.SetVolume(percent.min(100) as f64 / 100.0);
+        let mut w = self.start.wish.lock().unwrap();
+        match self.engine() {
+            Some(e) => e.volume(percent),
+            None => w.volume = Some(percent),
+        }
     }
     /// Louder or quieter than the file. 1.0 = no change.
     pub fn gain(&self, g: f32) {
@@ -981,20 +1124,26 @@ impl Player {
         self.parts.level.iter().zip(v).for_each(|(l, v)| l.store((v * 1000.0) as u32, Ordering::Relaxed));
     }
     pub unsafe fn play(&self, on: bool) {
-        let _ = if on { self.e.Play() } else { self.e.Pause() };
+        let mut w = self.start.wish.lock().unwrap();
+        match self.engine() {
+            Some(e) => drop(if on { e.e.Play() } else { e.e.Pause() }),
+            None => w.play = on,
+        }
     }
     /// Take the next picture when there is one. During a jump the player has only black, so the last picture stays.
     pub unsafe fn update(&mut self) -> bool {
-        if !self.ready() {
-            return false;
+        let start = self.start.clone();
+        let Some(e) = start.engine.get().filter(|e| e.ready()) else { return false };
+        let first = start.wish.lock().unwrap().first.take();
+        let came = first.is_some();
+        if came {
+            self.frame = first;
         }
-        // Without this call the player stands still. S_OK = there is a new picture, S_FALSE = there is none.
-        let mut time = 0i64;
-        let new = (Interface::vtable(&self.e).OnVideoStreamTick)(self.e.as_raw(), &mut time) == S_OK;
-        if self.e.IsSeeking().as_bool() {
-            return false;
+        let new = e.tick();
+        if e.e.IsSeeking().as_bool() {
+            return came;
         }
-        let new = new && self.copy().is_ok();
+        let new = came | (new && e.copy(&mut self.bmp, &mut self.frame).is_ok());
         // Where a clip has sound but no picture, the jump ends without a new picture.
         let late = self.to.get().is_some() && self.over.get().map_or_else(|| { self.over.set(Some(std::time::Instant::now())); false }, |o| o.elapsed().as_millis() > 250);
         if new || late || self.to.get().is_none() {
@@ -1005,25 +1154,6 @@ impl Player {
         }
         new
     }
-    unsafe fn copy(&mut self) -> Result<()> {
-        let (mut w, mut h) = (0, 0);
-        self.e.GetNativeVideoSize(Some(&mut w), Some(&mut h))?;
-        if w == 0 || h == 0 {
-            return Err(no_video());
-        }
-        if !matches!(&self.bmp, Some(b) if (b.1, b.2) == (w, h)) {
-            self.bmp = Some((self.wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppBGRA, WICBitmapCacheOnLoad)?, w, h));
-        }
-        let bmp = &self.bmp.as_ref().unwrap().0;
-        let dst = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
-        self.e.TransferVideoFrame(bmp, None, &dst, None)?;
-        // Use the memory of the last picture again.
-        let mut px = self.frame.take().map(|f| f.px).unwrap_or_default();
-        px.resize((w * h * 4) as usize, 0);
-        bmp.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
-        self.frame = Some(Img { w, h, px });
-        Ok(())
-    }
 }
 
 impl Drop for Player {
@@ -1031,7 +1161,12 @@ impl Drop for Player {
         unsafe {
             self.parts.quit.store(true, Ordering::Relaxed);
             self.tracks.quit();
-            let _ = self.e.Shutdown();
+            // Without an engine the thread sees `quit` and ends the player itself.
+            let mut w = self.start.wish.lock().unwrap();
+            w.quit = true;
+            if let Some(e) = self.engine() {
+                let _ = e.e.Shutdown();
+            }
         }
     }
 }
@@ -1045,14 +1180,18 @@ pub type Binned = (PathBuf, IShellItem);
 
 /// Windows tells here where a deleted file is in the recycle bin.
 #[implement(IFileOperationProgressSink)]
-struct Bin(std::rc::Rc<RefCell<Vec<Binned>>>);
+struct Bin {
+    out: std::rc::Rc<RefCell<Vec<Binned>>>,
+    /// Never delete a file for ever: a drive without a recycle bin, or a file that is too large for it.
+    safe: bool,
+}
 
 #[allow(non_snake_case)]
 impl IFileOperationProgressSink_Impl for Bin_Impl {
     fn PostDeleteItem(&self, _: u32, item: Option<&IShellItem>, hr: HRESULT, new: Option<&IShellItem>) -> Result<()> {
         if let (true, Some(item), Some(new)) = (hr.is_ok(), item, new) {
             if let Some(p) = unsafe { place(item) } {
-                self.0.borrow_mut().push((p, new.clone()));
+                self.out.borrow_mut().push((p, new.clone()));
             }
         }
         Ok(())
@@ -1065,7 +1204,10 @@ impl IFileOperationProgressSink_Impl for Bin_Impl {
     fn PostMoveItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR, _: HRESULT, _: Option<&IShellItem>) -> Result<()> { Ok(()) }
     fn PreCopyItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
     fn PostCopyItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR, _: HRESULT, _: Option<&IShellItem>) -> Result<()> { Ok(()) }
-    fn PreDeleteItem(&self, _: u32, _: Option<&IShellItem>) -> Result<()> { Ok(()) }
+    fn PreDeleteItem(&self, flags: u32, _: Option<&IShellItem>) -> Result<()> {
+        // Windows tells here if the file goes to the recycle bin.
+        if self.safe && flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 { Err(E_ABORT.into()) } else { Ok(()) }
+    }
     fn PreNewItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
     fn PostNewItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Option<&IShellItem>) -> Result<()> { Ok(()) }
     fn UpdateProgress(&self, _: u32, _: u32) -> Result<()> { Ok(()) }
@@ -1087,12 +1229,24 @@ unsafe fn file_operation(flags: FILEOPERATION_FLAGS) -> Result<IFileOperation> {
     Ok(op)
 }
 
+/// Free bytes at the place of this folder.
+pub fn free_space(folder: &Path) -> Option<u64> {
+    let p = folder.ancestors().find(|p| p.is_dir())?;
+    let (name, mut free) = (wide(&p.display().to_string()), 0u64);
+    unsafe { windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(PCWSTR(name.as_ptr()), Some(&mut free), None, None).ok().map(|_| free) }
+}
+
 /// Move files to the recycle bin. Gives those that `restore` can bring back.
-pub unsafe fn recycle(paths: &[PathBuf]) -> Vec<Binned> {
+/// `safe`: a file that cannot go to the recycle bin stays. Without it, Windows deletes such a file.
+pub unsafe fn recycle(paths: &[PathBuf], safe: bool) -> Vec<Binned> {
+    if safe && paths.len() > 1 {
+        // One file that must stay does not stop the others.
+        return paths.iter().flat_map(|p| recycle(std::slice::from_ref(p), true)).collect();
+    }
     let out = std::rc::Rc::new(RefCell::new(vec![]));
     let run = || -> Result<()> {
         let op = file_operation(FOFX_RECYCLEONDELETE)?;
-        let sink: IFileOperationProgressSink = Bin(out.clone()).into();
+        let sink: IFileOperationProgressSink = Bin { out: out.clone(), safe }.into();
         for p in paths {
             if let Ok(i) = shell_item(p) {
                 op.DeleteItem(&i, &sink)?;
@@ -1192,7 +1346,7 @@ mod tests {
             let _ = windows::Win32::System::Ole::OleInitialize(None);
             MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
             for f in std::env::var("OPENCLIP_TEST_FILES").unwrap().split(';') {
-                let mut p = Player::open(Path::new(f), HWND::default(), 0).unwrap();
+                let mut p = Player::open(Path::new(f), HWND::default(), 0);
                 p.parts.ready.store(true, Ordering::Relaxed);
                 let t = std::time::Instant::now();
                 while t.elapsed().as_millis() < 1500 && HEARD.lock().unwrap().len() < 6 {
@@ -1222,7 +1376,7 @@ mod tests {
                 let which = tracks_to_play(Path::new(f), &|| true).unwrap();
                 println!("{f}: tracks {which:?} after {} ms", t.elapsed().as_millis());
                 let mut all = vec![];
-                let mut p = Player::open(Path::new(f), HWND::default(), 0).unwrap();
+                let mut p = Player::open(Path::new(f), HWND::default(), 0);
                 while !p.ready() || p.frame.is_none() {
                     p.update();
                     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1276,7 +1430,7 @@ mod tests {
             let clip = dir.join("three tones.mp4");
             crate::cut::tests::clip_with_parts(&clip);
             assert_eq!(crate::cut::parts(&clip), [true; 3]);
-            let mut p = Player::open(&clip, HWND::default(), 0).unwrap();
+            let mut p = Player::open(&clip, HWND::default(), 0);
             let t = std::time::Instant::now();
             p.load_parts();
             while !p.parts.ready.load(Ordering::Relaxed) || !p.ready() {
@@ -1357,7 +1511,7 @@ mod tests {
             }
             let time = std::fs::metadata(&files[1]).unwrap().modified().unwrap();
             let t = std::time::Instant::now();
-            let bin = recycle(&files);
+            let bin = recycle(&files, true);
             println!("delete {} ms", t.elapsed().as_millis());
             assert!(bin.len() == 2 && files.iter().all(|f| !f.exists()));
             let inside = |i: &IShellItem| PathBuf::from(i.GetDisplayName(SIGDN_FILESYSPATH).unwrap().to_string().unwrap());
@@ -1421,7 +1575,7 @@ mod tests {
         unsafe {
             let _ = windows::Win32::System::Ole::OleInitialize(None);
             MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
-            let mut p = Player::open(Path::new(&std::env::var("OPENCLIP_TEST_FILE").unwrap()), HWND::default(), 0).unwrap();
+            let mut p = Player::open(Path::new(&std::env::var("OPENCLIP_TEST_FILE").unwrap()), HWND::default(), 0);
             p.gain(1.6);
             let t = std::time::Instant::now();
             let mut on = false;
@@ -1449,7 +1603,7 @@ mod tests {
             for f in std::env::var("OPENCLIP_TEST_FILES").unwrap().split(';') {
                 let path = Path::new(f);
                 let t0 = std::time::Instant::now();
-                let mut p = Player::open(path, HWND::default(), 0).unwrap();
+                let mut p = Player::open(path, HWND::default(), 0);
                 let opened = t0.elapsed().as_millis();
                 let wait = |p: &mut Player, black: &mut u32| {
                     let t = std::time::Instant::now();
@@ -1632,7 +1786,7 @@ mod tests {
             MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
             for f in std::env::var("OPENCLIP_TEST_FILES").unwrap().split(';') {
                 for ticks in [false, true] {
-                    let p = Player::open(Path::new(f), HWND::default(), 0).unwrap();
+                    let p = Player::open(Path::new(f), HWND::default(), 0);
                     let t = std::time::Instant::now();
                     while !p.ready() && t.elapsed().as_secs() < 5 {
                         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1643,14 +1797,14 @@ mod tests {
                     let mut first = 0;
                     while t.elapsed().as_millis() < 3000 {
                         if ticks {
-                            let _ = p.e.OnVideoStreamTick();
+                            let _ = p.engine().unwrap().tick();
                         }
                         if first == 0 && p.pos() > 0.05 {
                             first = t.elapsed().as_millis();
                         }
                         std::thread::sleep(std::time::Duration::from_millis(15));
                     }
-                    println!("{f}: ticks {ticks}, ready {ready} ms, moves after {first} ms, pos {:.2}, state {}, playing {}, error {:?}", p.pos(), p.e.GetReadyState(), p.playing(), p.e.GetError().map(|e| e.GetErrorCode()));
+                    println!("{f}: ticks {ticks}, ready {ready} ms, moves after {first} ms, pos {:.2}, state {}, playing {}, error {:?}", p.pos(), p.engine().unwrap().e.GetReadyState(), p.playing(), p.engine().unwrap().e.GetError().map(|e| e.GetErrorCode()));
                 }
             }
         }

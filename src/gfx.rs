@@ -292,6 +292,8 @@ pub struct Surface {
     brush: ID2D1SolidColorBrush,
     grain: ID2D1BitmapBrush,
     bitmaps: RefCell<HashMap<String, ID2D1Bitmap>>,
+    /// The image that is on its way to the graphics card, and how many of its lines are there.
+    coming: RefCell<Option<(String, ID2D1Bitmap, u32)>>,
     /// Gradients by their two colours. To make one costs much more than to use one.
     gradients: RefCell<HashMap<[u32; 4], ID2D1LinearGradientBrush>>,
     /// Zero point and size of all drawing.
@@ -339,7 +341,7 @@ impl Surface {
             }),
             None,
         )?;
-        Ok(Surface { rt, hwnd_rt: None, brush, grain, bitmaps: Default::default(), gradients: Default::default(), at: Cell::new((0.0, 0.0, 1.0)), alpha: Cell::new(1.0), old: Default::default() })
+        Ok(Surface { rt, hwnd_rt: None, brush, grain, bitmaps: Default::default(), coming: Default::default(), gradients: Default::default(), at: Cell::new((0.0, 0.0, 1.0)), alpha: Cell::new(1.0), old: Default::default() })
     }
 
     pub unsafe fn for_window(g: &Gfx, hwnd: HWND, w: u32, h: u32, dpi: f32) -> Result<Surface> {
@@ -357,6 +359,7 @@ impl Surface {
 
     pub fn forget(&self, key: &str) {
         self.bitmaps.borrow_mut().remove(key);
+        self.coming.borrow_mut().take_if(|c| c.0 == key);
     }
 
     /// Keep the picture that is on the surface now.
@@ -714,27 +717,50 @@ impl Canvas<'_> {
         }
     }
 
-    pub unsafe fn image_zoom(&self, key: &str, img: &Img, b: R, rad: f32, zoom: f32) {
-        let have = self.s.bitmaps.borrow().get(key).cloned();
-        let bmp = match have {
-            Some(x) => x,
+    /// Bring an image to the graphics card. True: it is there. With `ms` it stops after this time, and the next call goes on.
+    /// The first large image of a process costs 40 ms: the driver makes its memory for uploads. Later ones cost about 1 ms.
+    pub unsafe fn load(&self, key: &str, img: &Img, ms: Option<f32>) -> bool {
+        if self.s.bitmaps.borrow().contains_key(key) {
+            return true;
+        }
+        let start = std::time::Instant::now();
+        let old = self.s.coming.borrow_mut().take_if(|c| c.0 == key);
+        let (bmp, mut y) = match old {
+            Some(c) => (c.1, c.2),
             None => {
-                let Ok(x) = self.s.rt.CreateBitmap(
-                    D2D_SIZE_U { width: img.w, height: img.h },
-                    Some(img.px.as_ptr() as *const _),
-                    img.w * 4,
-                    &D2D1_BITMAP_PROPERTIES {
-                        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
-                        dpiX: 96.0,
-                        dpiY: 96.0,
-                    },
-                ) else {
-                    return;
+                let p = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
                 };
-                self.s.bitmaps.borrow_mut().insert(key.to_string(), x.clone());
-                x
+                let Ok(x) = self.s.rt.CreateBitmap(D2D_SIZE_U { width: img.w, height: img.h }, None, 0, &p) else { return false };
+                (x, 0)
             }
         };
+        // Parts of 1 MB.
+        let line = img.w as usize * 4;
+        let part = ((1 << 20) / line.max(1)).max(1) as u32;
+        while y < img.h {
+            let end = (y + part).min(img.h);
+            let px = &img.px[y as usize * line..end as usize * line];
+            if bmp.CopyFromMemory(Some(&D2D_RECT_U { left: 0, top: y, right: img.w, bottom: end }), px.as_ptr() as *const _, line as u32).is_err() {
+                return false;
+            }
+            y = end;
+            if y < img.h && ms.map_or(false, |m| start.elapsed().as_secs_f32() * 1000.0 > m) {
+                *self.s.coming.borrow_mut() = Some((key.to_string(), bmp, y));
+                return false;
+            }
+        }
+        self.s.bitmaps.borrow_mut().insert(key.to_string(), bmp);
+        true
+    }
+
+    pub unsafe fn image_zoom(&self, key: &str, img: &Img, b: R, rad: f32, zoom: f32) {
+        if !self.load(key, img, None) {
+            return;
+        }
+        let Some(bmp) = self.s.bitmaps.borrow().get(key).cloned() else { return };
         let k = (b.w / img.w as f32).max(b.h / img.h as f32) * zoom;
         let m = Matrix3x2 {
             M11: k,

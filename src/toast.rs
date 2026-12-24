@@ -38,6 +38,12 @@ pub enum Kind {
     Again,
     /// There is a new version.
     Update,
+    /// A recording from start to stop: it begins, it is saved, the disk is full, it is not saved.
+    Filming,
+    Filmed,
+    FilmFull,
+    FilmFailed,
+    FilmKept,
 }
 
 pub struct Toast {
@@ -48,6 +54,8 @@ pub struct Toast {
     pub hotkey: String,
     /// What the keys do.
     pub keys: String,
+    /// The key that stops a recording.
+    pub record: Option<String>,
 }
 
 impl Toast {
@@ -56,7 +64,7 @@ impl Toast {
         c.shadow(b, 12.0, 18.0, 0.55);
         c.fill_v(b, 12.0, C(0x1d1d1d, 1.0), C(0x121212, 1.0));
         // Red: something did not work.
-        let bad = matches!(self.kind, Kind::Failed | Kind::Hotkey | Kind::Stopped);
+        let bad = matches!(self.kind, Kind::Failed | Kind::Hotkey | Kind::Stopped | Kind::FilmFull | Kind::FilmFailed | Kind::FilmKept);
         if bad {
             c.edge(b, 12.0, C(RED.0, 0.75), C(RED.0, 0.3));
         } else {
@@ -66,13 +74,18 @@ impl Toast {
             Kind::Saved => ("Clip saved".to_string(), self.len.map_or(String::new(), crate::ui::clock), icons::CHECK),
             Kind::Failed => ("Clip not saved".to_string(), "Check the save folder".to_string(), icons::ALERT_TRIANGLE),
             Kind::Hotkey => (format!("{} is in use", self.hotkey), "Choose another hotkey".to_string(), icons::KEYBOARD),
-            Kind::Ready => ("Recording".to_string(), self.keys.clone(), icons::PLAYER_RECORD),
-            Kind::Stopped => ("Recording stopped".to_string(), "It starts again by itself".to_string(), icons::ALERT_TRIANGLE),
-            Kind::Again => ("Recording again".to_string(), "The buffer starts from zero".to_string(), icons::PLAYER_RECORD),
+            Kind::Ready => ("Replay is on".to_string(), self.keys.clone(), icons::PLAYER_RECORD),
+            Kind::Stopped => ("Replay stopped".to_string(), "It starts again by itself".to_string(), icons::ALERT_TRIANGLE),
+            Kind::Again => ("Replay is on again".to_string(), "The buffer starts from zero".to_string(), icons::PLAYER_RECORD),
             Kind::Update => ("Update available".to_string(), format!("Open OpenClip to get {}", self.hotkey), icons::DOWNLOAD),
+            Kind::Filming => ("Recording started".to_string(), self.record.as_ref().map_or("Stop it in OpenClip".to_string(), |k| format!("{k} stops it")), icons::PLAYER_RECORD),
+            Kind::Filmed => ("Recording saved".to_string(), self.len.map_or(String::new(), crate::ui::clock), icons::CHECK),
+            Kind::FilmFull => ("Recording stopped".to_string(), "It is saved. The disk is full".to_string(), icons::ALERT_TRIANGLE),
+            Kind::FilmKept => ("Recording not ready yet".to_string(), "It is safe. OpenClip tries again".to_string(), icons::ALERT_TRIANGLE),
+            Kind::FilmFailed => ("Recording not possible".to_string(), "Check the save folder".to_string(), icons::ALERT_TRIANGLE),
         };
         let mut x = PAD + 10.0;
-        if let (Kind::Saved, Some(img)) = (self.kind, &self.img) {
+        if let (Kind::Saved | Kind::Filmed, Some(img)) = (self.kind, &self.img) {
             let t = r(x, PAD + 10.0, 100.0, 56.0);
             c.image("thumb", img, t, 6.0);
             c.edge(t, 6.0, wa(0.22), wa(0.10));
@@ -213,15 +226,24 @@ pub fn run(kind: &str, path: Option<PathBuf>) {
         "stopped" => Kind::Stopped,
         "again" => Kind::Again,
         "update" => Kind::Update,
+        "filming" => Kind::Filming,
+        "filmed" => Kind::Filmed,
+        "filmfull" => Kind::FilmFull,
+        "filmfailed" => Kind::FilmFailed,
+        "filmkept" => Kind::FilmKept,
         _ => Kind::Ready,
     };
     unsafe {
         let s = Settings::load();
         // The sound comes first: it must not wait for the picture.
-        if s.sound && matches!(kind, Kind::Saved | Kind::Failed | Kind::Stopped) {
-            crate::sound::play(matches!(kind, Kind::Saved), !s.popup && !matches!(kind, Kind::Stopped));
+        let good = matches!(kind, Kind::Saved | Kind::Filmed);
+        // These popups come in any case.
+        let always = matches!(kind, Kind::Hotkey | Kind::Stopped | Kind::Again | Kind::Update | Kind::FilmFull | Kind::FilmFailed | Kind::FilmKept);
+        // The start of a recording has no sound: it would be in the recording.
+        if s.sound && (good || matches!(kind, Kind::Failed | Kind::Stopped | Kind::FilmFull | Kind::FilmFailed | Kind::FilmKept)) {
+            crate::sound::play(good, !s.popup && !always);
         }
-        if !s.popup && !matches!(kind, Kind::Hotkey | Kind::Stopped | Kind::Again | Kind::Update) {
+        if !s.popup && !always {
             return;
         }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -230,7 +252,7 @@ pub fn run(kind: &str, path: Option<PathBuf>) {
             windows::Win32::Media::MediaFoundation::MFSTARTUP_LITE,
         );
         let hotkey = path.as_ref().filter(|_| matches!(kind, Kind::Hotkey | Kind::Update)).map_or(s.hotkey_name(), |p| p.display().to_string());
-        let (img, len) = path.as_ref().filter(|_| kind == Kind::Saved).map_or((None, None), |p| media::thumb(p, 200));
+        let (img, len) = path.as_ref().filter(|_| good).map_or((None, None), |p| media::thumb(p, 200));
         // A new popup replaces the old one.
         if let Ok(old) = FindWindowW(CLASS, None) {
             let _ = PostMessageW(old, WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -269,7 +291,7 @@ pub fn run(kind: &str, path: Option<PathBuf>) {
         };
         // The popup must not be in the next clip. Older Windows versions do not know this. Then it is visible.
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        let t = Toast { kind, img, len, hotkey, keys: s.keys_text() };
+        let t = Toast { kind, img, len, hotkey, keys: s.keys_text(), record: s.record().map(|k| k.name()) };
         WIN = Box::into_raw(Box::new(Win { hwnd, g, t, scale, start: Instant::now(), x, y, closing: None, still: !crate::ui::animations(), left: s.corner % 2 == 1 }));
         let _ = (*WIN).paint();
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);

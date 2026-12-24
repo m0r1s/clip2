@@ -146,6 +146,11 @@ pub struct Settings {
     pub hotkey_mods: u32,
     /// The other keys, each with its own length.
     pub more: Vec<Key>,
+    /// The key that starts and stops a recording. 0 = no key.
+    pub record_vk: u32,
+    pub record_mods: u32,
+    /// Move the oldest clips to the recycle bin when all clips need more than this, in GB. 0 = never.
+    pub limit_gb: u32,
     pub folder: PathBuf,
     pub desktop_audio: bool,
     pub mic: bool,
@@ -198,6 +203,9 @@ impl Default for Settings {
             hotkey_vk: 0x77,
             hotkey_mods: 0,
             more: vec![],
+            record_vk: 0x77,
+            record_mods: 2,
+            limit_gb: 0,
             folder: videos().join("OpenClip"),
             desktop_audio: true,
             mic: false,
@@ -224,9 +232,19 @@ impl Default for Settings {
     }
 }
 
+/// Another process can read the file at any time. It must see the old text or the new one, never a part.
+pub fn write_whole(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let new = path.with_extension(format!("{}.new", std::process::id()));
+    if std::fs::write(&new, text).and_then(|_| std::fs::rename(&new, path)).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&new);
+    std::fs::write(path, text)
+}
+
 impl Settings {
     pub fn path() -> PathBuf {
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("openclip.exe"));
+        let exe = crate::app::exe().unwrap_or_else(|_| PathBuf::from("openclip.exe"));
         exe.with_file_name("openclip.ini")
     }
 
@@ -252,6 +270,9 @@ impl Settings {
                         s.more.push(Key { vk: *vk, mods: mods & 15, seconds: (*seconds).clamp(5, 600) });
                     }
                 }
+                ("record_vk", Some(n)) => s.record_vk = if n > 0xfe { 0 } else { n },
+                ("record_mods", Some(n)) => s.record_mods = n & 15,
+                ("limit_gb", Some(n)) => s.limit_gb = n,
                 ("mic_volume", Some(n)) => s.mic_volume = n.min(200),
                 ("volume", Some(n)) => s.volume = n.min(100),
                 ("sort", Some(n)) => s.sort = n,
@@ -285,6 +306,10 @@ impl Settings {
         if s.hotkey_vk == 0 || s.hotkey_vk > 0xfe {
             s.hotkey_vk = 0x77;
         }
+        // The keys for clips were there first.
+        if s.record().map_or(false, |r| s.keys().iter().any(|k| (k.vk, k.mods) == (r.vk, r.mods))) {
+            s.record_vk = 0;
+        }
         s
     }
 
@@ -295,7 +320,7 @@ impl Settings {
 
     pub fn save(&self) -> std::io::Result<()> {
         let text = format!(
-            "clip_seconds={}\r\nfps={}\r\nheight={}\r\nquality={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}folder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\n{}",
+            "clip_seconds={}\r\nfps={}\r\nheight={}\r\nquality={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}record_vk={}\r\nrecord_mods={}\r\nlimit_gb={}\r\nfolder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\n{}",
             self.clip_seconds,
             self.fps,
             self.height,
@@ -303,6 +328,9 @@ impl Settings {
             self.hotkey_vk,
             self.hotkey_mods,
             self.more.iter().map(|k| format!("key={},{},{}\r\n", k.seconds, k.vk, k.mods)).collect::<String>(),
+            self.record_vk,
+            self.record_mods,
+            self.limit_gb,
             self.folder.display(),
             self.desktop_audio as u32,
             self.mic as u32,
@@ -326,13 +354,32 @@ impl Settings {
             self.discord as u32,
             self.games.iter().map(|g| format!("game={}|{}\r\n", g.0, g.1)).collect::<String>()
         );
-        std::fs::write(Self::path(), text)
+        write_whole(&Self::path(), &text)
     }
 
     /// All keys. The first is the main key.
     pub fn keys(&self) -> Vec<Key> {
         let first = Key { vk: self.hotkey_vk, mods: self.hotkey_mods, seconds: self.clip_seconds };
         std::iter::once(first).chain(self.more.iter().copied()).collect()
+    }
+
+    /// Does the recorder need a new start for these settings?
+    pub fn restarts(&self, new: &Settings) -> bool {
+        let mut a = self.clone();
+        (a.record_vk, a.record_mods, a.limit_gb) = (new.record_vk, new.record_mods, new.limit_gb);
+        (a.popup, a.sound, a.volume, a.mic_volume) = (new.popup, new.sound, new.volume, new.mic_volume);
+        (a.updates, a.told, a.sort, a.column) = (new.updates, new.told.clone(), new.sort, new.column);
+        (a.name, a.date, a.folders, a.corner) = (new.name.clone(), new.date, new.folders, new.corner);
+        (a.discord, a.screen, a.games) = (new.discord, new.screen.clone(), new.games.clone());
+        // The buffer depends only on the longest clip.
+        let same = a.longest() == new.longest();
+        a.set_keys(new.keys());
+        a != *new || !same
+    }
+
+    /// The key that starts and stops a recording. It has no length.
+    pub fn record(&self) -> Option<Key> {
+        (self.record_vk != 0).then_some(Key { vk: self.record_vk, mods: self.record_mods, seconds: 0 })
     }
 
     pub fn set_keys(&mut self, mut v: Vec<Key>) {

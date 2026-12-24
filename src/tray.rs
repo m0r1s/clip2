@@ -25,7 +25,8 @@ const HEAD: f32 = 62.0;
 const LINE: f32 = 34.0;
 /// A thin line between two groups.
 const GAP: f32 = 11.0;
-pub const H: f32 = HEAD + 6.0 * LINE + 2.0 * GAP + 6.0;
+const LINES: usize = 7;
+pub const H: f32 = HEAD + LINES as f32 * LINE + 2.0 * GAP + 6.0;
 
 /// Size of the logo at the top.
 const LOGO: f32 = 28.0;
@@ -33,6 +34,8 @@ const LOGO: f32 = 28.0;
 pub struct Tray {
     /// 0 = the tray program does not answer, 2 = recording, 4 = paused
     pub state: isize,
+    /// How long the recording is, in ms and one more. 0 = there is none.
+    pub film: u32,
     pub autostart: bool,
     pub s: Settings,
     /// The line under the mouse or from the arrow keys.
@@ -54,11 +57,17 @@ pub unsafe fn logo(g: &Gfx, scale: f32) -> Option<(Vec<u8>, usize)> {
 }
 
 impl Tray {
-    fn list(&self) -> [Entry; 6] {
+    fn list(&self) -> [Entry; LINES] {
         let paused = self.state == app::PAUSED;
         [
             (icons::MOVIE, "Save clip", self.s.hotkey_name(), app::CMD_SAVE),
-            (if paused { icons::PLAYER_PLAY } else { icons::PLAYER_PAUSE }, if paused { "Resume recording" } else { "Pause recording" }, "P".into(), app::CMD_PAUSE),
+            (
+                if self.film > 0 { icons::PLAYER_STOP } else { icons::PLAYER_RECORD },
+                if self.film > 0 { "Stop recording" } else { "Start recording" },
+                self.s.record().map_or("R".into(), |k| k.name()),
+                app::CMD_RECORD,
+            ),
+            (if paused { icons::PLAYER_PLAY } else { icons::PLAYER_PAUSE }, if paused { "Resume replay" } else { "Pause replay" }, "P".into(), app::CMD_PAUSE),
             (icons::EXTERNAL_LINK, "Open OpenClip", "O".into(), app::CMD_SETTINGS),
             (icons::FOLDER, "Clips folder", "F".into(), app::CMD_FOLDER),
             (icons::POWER, "Start with Windows", "W".into(), app::CMD_AUTOSTART),
@@ -68,7 +77,7 @@ impl Tray {
 
     /// The place of a line.
     fn place(i: usize) -> R {
-        let gaps = (i >= 2) as u32 + (i >= 4) as u32;
+        let gaps = (i >= 3) as u32 + (i >= 5) as u32;
         r(PAD + 6.0, PAD + HEAD + i as f32 * LINE + gaps as f32 * GAP, W - 12.0, LINE)
     }
 
@@ -84,7 +93,8 @@ impl Tray {
             // What the recorder does, with the logo.
             let on = self.state == 2;
             let (title, sub) = match self.state {
-                2 => ("Recording", self.s.keys_text()),
+                2 if self.film > 0 => ("Recording", crate::ui::clock((self.film / 1000) as f64)),
+                2 => ("Replay is on", self.s.keys_text()),
                 app::PAUSED => ("Paused", "Nothing is recorded".to_string()),
                 3 => ("No picture", "It starts again by itself".to_string()),
                 _ => ("Starting", String::new()),
@@ -99,7 +109,7 @@ impl Tray {
 
             for (i, (icon, text, key, cmd)) in self.list().into_iter().enumerate() {
                 let q = Tray::place(i);
-                if matches!(i, 0 | 2 | 4) {
+                if matches!(i, 0 | 3 | 5) {
                     c.fill(r(b.x + 1.0, q.y - if i == 0 { 5.0 } else { GAP / 2.0 + 0.5 }, b.w - 2.0, 1.0), 0.0, wa(0.08));
                 }
                 // A paused recorder has nothing to save.
@@ -140,7 +150,7 @@ impl Win {
 
     fn line(&self, lp: LPARAM) -> Option<usize> {
         let (x, y) = ((lp.0 & 0xffff) as i16 as f32 / self.scale, (lp.0 >> 16 & 0xffff) as i16 as f32 / self.scale);
-        (0..6).find(|i| Tray::place(*i).has(x, y))
+        (0..LINES).find(|i| Tray::place(*i).has(x, y))
     }
 
     unsafe fn run(&mut self, i: usize) {
@@ -188,8 +198,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let n = w.t.at;
             match k {
                 VK_ESCAPE => drop(DestroyWindow(hwnd)),
-                VK_DOWN => w.t.at = Some(n.map_or(0, |i| (i + 1) % 6)),
-                VK_UP => w.t.at = Some(n.map_or(5, |i| (i + 5) % 6)),
+                VK_DOWN => w.t.at = Some(n.map_or(0, |i| (i + 1) % LINES)),
+                VK_UP => w.t.at = Some(n.map_or(LINES - 1, |i| (i + LINES - 1) % LINES)),
                 VK_RETURN | VK_SPACE => {
                     if let Some(i) = n {
                         w.run(i);
@@ -198,7 +208,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 _ => {
                     let key = (wp.0 as u8 as char).to_string();
-                    let i = if k == VK_S { Some(0) } else { w.t.list().iter().position(|e| e.2 == key) };
+                    let i = if k == VK_S {
+                        Some(0)
+                    } else if k == VK_R {
+                        Some(1)
+                    } else { w.t.list().iter().position(|e| e.2 == key) };
                     if let Some(i) = i {
                         w.run(i);
                         return LRESULT(0);
@@ -229,7 +243,8 @@ pub fn run() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let Ok(g) = Gfx::new() else { return };
-        let state = FindWindowW(WINDOW_CLASS, w!("OpenClip")).map_or(0, |h| SendMessageW(h, WM_APP_STATUS, WPARAM(0), LPARAM(0)).0);
+        let ask = |msg, what| FindWindowW(WINDOW_CLASS, w!("OpenClip")).map_or(0, |h| SendMessageW(h, msg, WPARAM(what), LPARAM(0)).0);
+        let (state, film) = (ask(WM_APP_STATUS, 0), ask(app::WM_APP_INFO, 5) as u32);
         let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let class = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance, lpszClassName: CLASS, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
         RegisterClassW(&class);
@@ -246,7 +261,7 @@ pub fn run() {
         let pad = (PAD * scale) as i32;
         let Ok(hwnd) = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLASS, w!("OpenClip menu"), WS_POPUP, x - pad, y - pad, 10, 10, None, None, instance, None) else { return };
         let logo = logo(&g, scale);
-        let t = Tray { logo, state, autostart: autostart_is_on(), s: Settings::load(), at: None, mo: Motion::new(!crate::ui::animations()) };
+        let t = Tray { logo, state, film, autostart: autostart_is_on(), s: Settings::load(), at: None, mo: Motion::new(!crate::ui::animations()) };
         WIN = Box::into_raw(Box::new(Win { hwnd, g, t, scale, pos: POINT { x: x - pad, y: y - pad } }));
         // The first value of a movement is its end. So count one picture before the first one.
         (*WIN).t.mo.frame();

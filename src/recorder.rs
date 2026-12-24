@@ -1,13 +1,13 @@
 //! The recorder thread: capture, encode, keep the last N seconds, save on request.
 
 use crate::encoder::RateControl;
-use crate::{audio, capture, encoder, h264, mp4, ring};
-use std::path::PathBuf;
+use crate::{audio, capture, encoder, film, h264, mp4, ring};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use windows::core::Result;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, SYSTEMTIME, WPARAM};
 use windows::Win32::Media::MediaFoundation::{MFStartup, MFSTARTUP_LITE, MF_VERSION};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -123,6 +123,14 @@ pub struct Shared {
     pub stats: std::sync::Mutex<Stats>,
     /// Loudness of the microphone in percent.
     pub mic_volume: Arc<AtomicU32>,
+    /// The user wants a recording from start to stop. See film.rs.
+    pub film: AtomicBool,
+    /// How long the recording is, in ms and one more. 0 = there is none.
+    pub film_ms: AtomicU32,
+    /// The game that is in front now, for the name of the recording.
+    pub film_game: std::sync::Mutex<Option<String>>,
+    /// How many recordings ended.
+    pub films_done: AtomicU32,
 }
 
 impl Shared {
@@ -144,6 +152,10 @@ impl Shared {
             screen_nr: AtomicU32::new(0),
             stats: Default::default(),
             mic_volume: Arc::new(AtomicU32::new(100)),
+            film: AtomicBool::new(false),
+            film_ms: AtomicU32::new(0),
+            film_game: Default::default(),
+            films_done: AtomicU32::new(0),
         })
     }
 }
@@ -157,10 +169,10 @@ fn qpc() -> i64 {
 }
 
 /// The path of a new clip. It never replaces a file.
-fn clip_path(folder: &PathBuf, name: &Naming, game: Option<&str>) -> PathBuf {
-    let n = crate::settings::clip_name(&name.pattern, game, unsafe { GetLocalTime() }, name.date);
+pub fn clip_path(folder: &Path, name: &Naming, game: Option<&str>, time: SYSTEMTIME) -> PathBuf {
+    let n = crate::settings::clip_name(&name.pattern, game, time, name.date);
     let of = crate::settings::file_name(game.unwrap_or(crate::games::DESKTOP));
-    let folder = if name.folders && !of.is_empty() { folder.join(of) } else { folder.clone() };
+    let folder = if name.folders && !of.is_empty() { folder.join(of) } else { folder.to_path_buf() };
     let mut p = folder.join(format!("{n}.mp4"));
     let mut i = 2;
     while p.exists() {
@@ -187,8 +199,9 @@ fn clip_audio(sh: &audio::AudioShared, first: u64, last: u64, fps: u32) -> Vec<m
     // Position of the clip start and end in the decoded sound.
     let d0 = first as i64 * RATE / fps as i64 + AAC_DELAY;
     let d1 = (last as i64 + 1) * RATE / fps as i64 + AAC_DELAY;
-    // One more frame at the start: the decoder needs it to start clean.
-    let k_start = (d0 / FRAME - 1).max(0) as u64;
+    // The first complete frame. The up to 21 ms before it are silent: Windows plays all the sound late
+    // when an edit list starts inside of the sound.
+    let k_start = (d0 + FRAME - 1).div_euclid(FRAME).max(0) as u64;
     let k_end = ((d1 + FRAME - 1) / FRAME) as u64;
     // The newest sound is some 100 ms behind the picture. Wait for it, but not long.
     let t = Instant::now();
@@ -200,9 +213,8 @@ fn clip_audio(sh: &audio::AudioShared, first: u64, last: u64, fps: u32) -> Vec<m
     let names = std::iter::once("OpenClip").chain(audio::PARTS);
     let mut v: Vec<mp4::AudioInfo> = sh.rings.lock().unwrap().iter().zip(names).map(|(ring, name)| {
         let (got, frames) = ring.range(k_start, k_end);
-        let begin = got as i64 * FRAME;
-        let (skip, lead_ms) = if begin <= d0 { ((d0 - begin) as u32, 0) } else { (0, ((begin - d0) * 1000 / RATE) as u32) };
-        mp4::AudioInfo { frames, skip, lead_ms, bitrate: audio::AAC_BITRATE, name }
+        let lead_ms = (((got as i64 * FRAME - d0).max(0) * 1000 + RATE / 2) / RATE) as u32;
+        mp4::AudioInfo { frames, lead_ms, bitrate: audio::AAC_BITRATE, name }
     }).collect();
     let mix = v.remove(0);
     if mix.frames.is_empty() {
@@ -303,6 +315,7 @@ fn run_loop(cfg: Config, shared: Arc<Shared>) {
         });
         crate::stamp("Media Foundation started");
         let r = record(&cfg, &shared);
+        shared.film_ms.store(0, Ordering::Relaxed);
         shared.state.store(STATE_ERROR, Ordering::Relaxed);
         match r {
             Ok(true) => break,
@@ -323,6 +336,18 @@ fn run_loop(cfg: Config, shared: Arc<Shared>) {
             }
             shared.beat.fetch_add(1, Ordering::Relaxed);
             std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+/// Stops the sound at the end of `record`, also after an error.
+struct Quiet(Option<Arc<audio::AudioShared>>);
+
+impl Drop for Quiet {
+    fn drop(&mut self) {
+        if let Some(sh) = &self.0 {
+            sh.quit.store(true, Ordering::Relaxed);
+            sh.wake();
         }
     }
 }
@@ -436,6 +461,11 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     } else {
         None
     };
+    // After an error the sound must stop too. The next try starts its own.
+    let _quiet = Quiet(audio.as_ref().map(|a| a.0.clone()));
+    // The recording from start to stop, and the ones that still write their last part. An error completes them.
+    let mut film: Option<film::Film> = None;
+    let mut ending: Vec<std::thread::JoinHandle<()>> = vec![];
     let (mut work_sum, mut work_max, mut late_frames, mut new_images) = (0i64, 0i64, 0u64, 0u64);
     // Repeat frames (see h264.rs). `fill` is known after the first keyframe came out of the encoder.
     let mut fill: Option<h264::StreamInfo> = None;
@@ -483,6 +513,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     while !shared.quit.load(Ordering::Relaxed) {
         shared.beat.fetch_add(1, Ordering::Relaxed);
         let took = std::mem::replace(&mut pass, Instant::now()).elapsed().as_millis().min(300);
+        let was = n;
         gone = if cap.is_lost() { gone + took } else { 0 };
         if gone >= 5000 {
             // On the lock screen there is nothing to record. But when the user is there, a new start can help:
@@ -556,6 +587,11 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
             }
             mark(1);
         }
+        if n - was > 30 * fps as u64 && film.is_some() {
+            // The PC was asleep. The recording ends before that, and not with hours of a still picture.
+            shared.film.store(false, Ordering::Relaxed);
+            ending.extend(film.take().map(|x| x.stop()));
+        }
         if changed {
             new_images += 1;
             idle_passes = 0;
@@ -576,6 +612,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
         let mut produced = true;
         {
             let ring = &mut ring;
+            let film = &mut film;
             let scratch = &mut scratch;
             let bytes_total = &mut bytes_total;
             let mut sink = |data: &[u8], time: i64| {
@@ -583,7 +620,11 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
                 let key = mp4::annexb_to_avcc(data, scratch, &mut ring.sps, &mut ring.pps);
                 *bytes_total += scratch.len() as u64;
                 let index = ((time + frame_time / 2) / frame_time) as u64;
-                ring.push(mp4::Frame { data: scratch[..].into(), key, index });
+                let f = mp4::Frame { data: scratch[..].into(), key, index };
+                if let Some(x) = film {
+                    x.frame(&f);
+                }
+                ring.push(f);
             };
             if changed || fill.is_none() {
                 let keyframe = enc.can_force && key_due;
@@ -613,6 +654,9 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
                 produced = !slept;
             }
         }
+        if let (true, false, Some(x)) = (slept, produced, &mut film) {
+            x.still(n);
+        }
         let dt = qpc() - t0;
         work_sum += dt;
         work_max = work_max.max(dt);
@@ -629,6 +673,25 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
                 let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
             }
         }
+
+        let want = shared.film.load(Ordering::Relaxed);
+        if want && film.is_none() && fill_checked && ring.len() > 0 {
+            let s = film::Setup {
+                folder: cfg.folder.clone(),
+                size: (w, h),
+                fps,
+                sps: ring.sps.clone(),
+                pps: ring.pps.clone(),
+                info: fill.clone(),
+                audio: audio.as_ref().map(|a| a.0.clone()),
+            };
+            film = Some(film::Film::start(s, ring.snapshot(n), n, enc.idle(), shared));
+        }
+        if film.as_ref().map_or(false, |x| !want || x.ended()) {
+            ending.retain(|t| !t.is_finished());
+            ending.extend(film.take().map(|x| x.stop()));
+        }
+        shared.film_ms.store(film.as_ref().map_or(0, |x| (n.saturating_sub(x.from) * 1000 / fps as u64) as u32 + 1), Ordering::Relaxed);
 
         let whole = cfg.clip_seconds as u64 * fps as u64;
         shared.filled.store((n.min(whole) * 1000 / fps as u64) as u32, Ordering::Relaxed);
@@ -665,7 +728,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
             let clip_end = n;
             let (sps, pps) = (ring.sps.clone(), ring.pps.clone());
             let game = shared.game.lock().unwrap().clone();
-            let path = clip_path(&cfg.folder, &shared.name.lock().unwrap(), game.as_deref());
+            let path = clip_path(&cfg.folder, &shared.name.lock().unwrap(), game.as_deref(), unsafe { GetLocalTime() });
             let shared2 = shared.clone();
             let ash = audio.as_ref().map(|a| a.0.clone());
             std::thread::spawn(move || {
@@ -679,11 +742,11 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
                     _ => vec![],
                 };
                 let waited = t.elapsed().as_millis();
-                let mut ok = true;
+                let mut done = None;
                 let whole = t;
                 let t = Instant::now();
                 match mp4::write(&path, &info, &frames, &sound) {
-                    Ok(bytes) => {
+                    Ok((bytes, path)) => {
                         shared2.stats.lock().unwrap().saved = (whole.elapsed().as_millis() as u32, bytes);
                         println!(
                         "saved {} ({} frames, {:.1} s, {:.1} MB, {} audio frames in {} tracks, waited {waited} ms for audio, write {} ms)",
@@ -694,14 +757,13 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
                         sound.first().map_or(0, |a| a.frames.len()),
                         sound.len(),
                         t.elapsed().as_millis()
-                        )
+                        );
+                        done = Some(path);
                     }
-                    Err(e) => {
-                        ok = false;
-                        println!("save failed: {e}")
-                    }
+                    Err(e) => println!("save failed: {e}"),
                 }
-                if ok {
+                let ok = done.is_some();
+                if let Some(path) = done {
                     // Drives without NTFS cannot keep the label. The clip itself is complete.
                     let _ = crate::games::set(&path, game.as_deref().unwrap_or(crate::games::DESKTOP));
                     *shared2.last.lock().unwrap() = Some(path);
@@ -738,6 +800,15 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
         cap.lost_count,
         cap.shots
     );
+    // The recording needs the last sound, so it ends first.
+    ending.extend(film.take().map(|x| x.stop()));
+    for t in ending {
+        // The files go to a slow disk: this is no hang.
+        while !t.is_finished() {
+            shared.beat.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
     if let Some((sh, thread)) = audio {
         sh.quit.store(true, Ordering::Relaxed);
         sh.wake();

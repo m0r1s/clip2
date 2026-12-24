@@ -9,6 +9,7 @@ mod capture;
 mod cut;
 mod discord;
 mod encoder;
+mod film;
 mod games;
 mod gfx;
 mod h264;
@@ -22,6 +23,7 @@ mod screens;
 mod settings;
 mod share;
 mod sound;
+mod tidy;
 mod toast;
 mod tray;
 mod ui;
@@ -57,6 +59,8 @@ fn test_mode(args: &[String]) {
     let mut seconds = 10;
     // The length of the clip. 0 = the length of the buffer.
     let mut save = 0;
+    // Record from start to stop too: `--film`.
+    let mut film = false;
     // The screens to record: `--screen 2`, or `--screen 2,3` to change in the middle.
     let mut screens: Vec<String> = vec![];
     let mut i = 0;
@@ -77,6 +81,7 @@ fn test_mode(args: &[String]) {
             "--no-shader" => cfg.no_shader = true,
             "--mic" => cfg.mic = true,
             "--disk" => cfg.disk = true,
+            "--film" => film = true,
             "--screen" => {
                 i += 1;
                 screens = args[i].split(',').map(|n| format!("\\\\.\\DISPLAY{n}")).collect();
@@ -117,6 +122,7 @@ fn test_mode(args: &[String]) {
     let probe = cfg.probe;
     let save = if save == 0 { cfg.clip_seconds } else { save };
     let shared = recorder::Shared::new();
+    shared.film.store(film, Ordering::Relaxed);
     let s2 = shared.clone();
     *shared.screen.lock().unwrap() = screens.first().cloned().unwrap_or_default();
     let rec = std::thread::spawn(move || recorder::run(cfg, s2));
@@ -166,6 +172,8 @@ fn main() {
         toast::run(args.get(1).map_or("", |s| s), args.get(2).map(PathBuf::from));
     } else if args.first().map_or(false, |a| a == "--cover") && args.len() == 3 {
         discord::helper(&args[1], &args[2]);
+    } else if args.first().map_or(false, |a| a == "--tidy") {
+        tidy::run();
     } else if args.first().map_or(false, |a| a == "--tray") {
         tray::run();
     } else if args.first().map_or(false, |a| a == "--shots") && args.len() == 3 {

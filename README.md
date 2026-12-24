@@ -59,6 +59,10 @@ If your friend was too loud, turn them down afterwards. OpenClip can record the 
 
 "Copy for Discord" makes a copy that fits under your upload limit and puts it on the clipboard.
 
+### Recording
+
+For more than a clip, press <kbd>Ctrl</kbd> + <kbd>F8</kbd> or click "Record", and do the same to stop. The replay goes on, so you can still save clips in the middle. The recording goes straight to the disk. If the PC crashes or loses power, OpenClip saves the recording at the next start. Only the last seconds can be missing.
+
 ### Player
 
 <img src="docs/readme/viewer.webp" alt="A Minecraft clip in the player">
@@ -78,6 +82,8 @@ While you play, OpenClip is only an icon in the tray. If the recording ever stop
 You can set up to four keys, each with its own clip length. "Custom" takes any length from 5 seconds to 10 minutes: move the slider or type it, for example `45` or `1:30`. The middle button and the side buttons of a mouse work too.
 
 With more than one screen, click the one you want to record, or leave it on "Automatic". Then OpenClip records the screen with your game, also while you look at a chat on another one for a short time. Without a game it follows the window you work in.
+
+If your clips fill the disk, set a "Storage limit". After each new clip, the oldest ones go to the recycle bin until the rest fits. Favorites and everything from the last 24 hours always stay. Files in the recycle bin still need space until you empty it.
 
 <img src="docs/readme/settings.webp" alt="The settings page">
 
@@ -99,6 +105,7 @@ It gets there by leaving the picture on the graphics card until it is encoded, a
 | Key | What it does |
 |---|---|
 | <kbd>F8</kbd> | Save a clip (you can change this key) |
+| <kbd>Ctrl</kbd> + <kbd>F8</kbd> | Start and stop a recording (you can change this key) |
 | <kbd>Ctrl</kbd> + <kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd> | Library, editor, settings |
 | <kbd>Ctrl</kbd> + <kbd>F</kbd> | Search |
 | <kbd>Space</kbd> | Play and pause |
@@ -107,6 +114,7 @@ It gets there by leaving the picture on the graphics card until it is encoded, a
 | <kbd>E</kbd> | Open the clip in the editor |
 | <kbd>F</kbd> | Full screen |
 | <kbd>Ctrl</kbd> + <kbd>S</kbd> | Save the cut |
+| <kbd>Ctrl</kbd> + click | Select clips |
 | <kbd>Del</kbd> | Delete (it asks first) |
 | <kbd>Ctrl</kbd> + <kbd>Z</kbd> | Undo the delete |
 

@@ -14,7 +14,7 @@ use crate::gfx::*;
 use crate::media::{self, Binned, Clip, Player};
 use crate::motion::Motion;
 use crate::settings::{self, Settings};
-use crate::{games, icons, screens, toast, update};
+use crate::{games, icons, screens, toast, tidy, update};
 use std::cell::Cell;
 use std::hash::Hash;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -24,7 +24,6 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Instant, SystemTime};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::*;
@@ -174,6 +173,9 @@ enum Field {
     Game(usize),
 }
 
+/// In `Act::Hotkey`: the key for recordings. The keys for clips have small numbers.
+const RECORD_KEY: usize = 99;
+
 /// Everything that a click can do.
 #[derive(Clone, PartialEq, Debug, Hash)]
 enum Act {
@@ -196,6 +198,8 @@ enum Act {
     /// Make the clip small and copy it.
     Discord(PathBuf),
     DiscordMb(u32),
+    /// The storage limit in GB, 0 = off.
+    Limit(u32),
     Show(PathBuf),
     Delete(PathBuf),
     Fav(PathBuf),
@@ -221,6 +225,10 @@ enum Act {
     Yes,
     No,
     Pause,
+    /// Start a recording, or stop it.
+    Record,
+    /// No key for that.
+    RecordKeyGone,
     /// To the hotkey setting, because another program uses the key.
     FixKey,
     /// The level line in the timeline.
@@ -339,14 +347,7 @@ fn disk(folder: &Path, need: u64) -> Option<Pill> {
     if !folder.ancestors().any(|p| p.is_dir()) {
         return Some(Pill::NoFolder);
     }
-    free_space(folder).filter(|f| *f < need).map(|_| Pill::DiskFull)
-}
-
-/// Free bytes at the place of this folder.
-fn free_space(folder: &Path) -> Option<u64> {
-    let p = folder.ancestors().find(|p| p.is_dir())?;
-    let (name, mut free) = (wide(&p.display().to_string()), 0u64);
-    unsafe { GetDiskFreeSpaceExW(PCWSTR(name.as_ptr()), Some(&mut free), None, None).ok().map(|_| free) }
+    media::free_space(folder).filter(|f| *f < need).map(|_| Pill::DiskFull)
 }
 
 /// The sign in the save button: four short lines, and their width. All signs have four, so each can become each other.
@@ -487,6 +488,8 @@ struct Ui {
     /// "Delete these clips?"
     confirm: Option<Vec<PathBuf>>,
     confirm_was: Option<Vec<PathBuf>>,
+    /// The question is about this new storage limit.
+    limit_ask: Option<u32>,
 
     /// The sign in the save button: what it shows, the sign before, the time of the change.
     pill_now: Pill,
@@ -506,6 +509,11 @@ struct Ui {
     filled: Option<u32>,
     /// Keys that another program has: one bit for each key.
     keys_bad: u32,
+    /// Another program has the key for a recording.
+    record_bad: bool,
+    /// How long the recording is, in ms, and when the recorder told it.
+    film: Option<u32>,
+    film_at: Instant,
     /// When the recorder gave this number.
     filled_at: Instant,
     /// What is wrong while the recorder runs: `Key`, `DiskFull` or `NoFolder`.
@@ -544,6 +552,8 @@ struct Ui {
 
     /// Counts the clips that were opened, also without a change of the view.
     open_nr: u32,
+    /// The clip whose first picture is on the graphics card.
+    loaded_nr: u32,
     /// 1 = the new view comes from the right, -1 = from the left, 0 = it only fades.
     side: f32,
     /// Where the picture was before: it glides from there to its new place.
@@ -669,6 +679,11 @@ pub fn length_short(seconds: u32) -> String {
     }
 }
 
+/// For more than one: "1 clip", "2 clips".
+fn clips_name(n: usize) -> String {
+    format!("{n} clip{}", if n == 1 { "" } else { "s" })
+}
+
 fn size_name(b: u64) -> String {
     let mb = b as f64 / 1e6;
     if mb >= 1000.0 {
@@ -748,7 +763,7 @@ fn short_name(game: &str) -> String {
 }
 
 pub fn open_window(args: &[String]) {
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = crate::app::exe() {
         let _ = std::process::Command::new(exe).args(args).spawn();
     }
 }
@@ -926,6 +941,7 @@ impl Ui {
             picked: HashSet::new(),
             pick_from: None,
             confirm: None,
+            limit_ask: None,
             confirm_was: None,
             pill_now: Pill::Start,
             pill_old: Pill::Start.sign(0.0),
@@ -938,6 +954,9 @@ impl Ui {
             pill_at_x: (0.0, 0.0),
             filled: None,
             keys_bad: 0,
+            record_bad: false,
+            film: None,
+            film_at: Instant::now(),
             filled_at: Instant::now(),
             trouble: None,
             gain: 1.0,
@@ -1009,6 +1028,7 @@ impl Ui {
             wanted,
             done: dr,
             open_nr: 0,
+            loaded_nr: 0,
             side: 0.0,
             fly: None,
             land: None,
@@ -1355,6 +1375,26 @@ impl Ui {
             free -= tw * a;
         }
 
+        // Start or stop a recording. The time runs in the button.
+        let on = matches!(self.state, 2 | 4);
+        let a = self.mo.on("record", on, 36.0);
+        if a > 0.0 {
+            let film = self.film_now();
+            let t = film.map_or("Record".to_string(), |ms| clock((ms / 1000) as f64));
+            // All digits get the same room, so the row does not shake.
+            let wide: String = t.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
+            let w = self.mo.px("recordw", c.g.text_width(&wide, 13.0, true) + 45.0, 40.0);
+            let q = r(free - w, y, w, 30.0);
+            let was = std::mem::replace(&mut self.ghost, !on);
+            c.group(a, 0.0, 1.0, r(q.x + 14.0 * (1.0 - a), q.y, q.w, q.h), || {
+                self.button(c, q, Some(if film.is_some() { icons::PLAYER_STOP } else { icons::PLAYER_RECORD }), &t, Act::Record, false);
+                // A white line: this goes on until the user stops it.
+                c.ring(q.grow(-0.5), 7.5, wa(0.75 * self.mo.on("filming", film.is_some(), 36.0)), 1.0);
+            });
+            self.ghost = was;
+            free -= (w + 10.0) * a;
+        }
+
         // A new version: a button on each page, until it is here.
         let on = self.update.version().is_some();
         let a = self.mo.on("update", on, 36.0);
@@ -1471,6 +1511,12 @@ impl Ui {
     /// The first key that another program has.
     fn bad_key(&self) -> Option<usize> {
         (0..self.s.keys().len()).find(|i| self.keys_bad >> i & 1 == 1)
+    }
+
+    /// How long the recording is now, in ms.
+    fn film_now(&self) -> Option<u32> {
+        let more = if self.mo.still { 0 } else { self.film_at.elapsed().as_millis().min(1100) as u32 };
+        self.film.map(|f| f + more)
     }
 
     /// ms in the buffer now. The recorder answers once per second, and between two answers the time goes on.
@@ -1887,6 +1933,13 @@ impl Ui {
         }
         let rows = (last + 1).div_ceil(cols as usize) as f32;
         self.content = 20.0 + rows * (ch + gap) + 6.0;
+        // At the end of the whole list: how much space the clips need.
+        if clips.len() == self.clips.len() {
+            let y = self.mo.px("space", self.content - 10.0, 44.0);
+            let t = if self.s.limit_gb > 0 { format!("{} of {} GB", self.space(), self.s.limit_gb) } else { self.space() };
+            c.text(&t, r(p.x, zero + y, p.w, 20.0), 12.5, false, Al::C, SUB);
+            self.content += 28.0;
+        }
         // The clip from the viewer goes back to its card.
         if let Some((path, from)) = self.land.clone() {
             let k = self.mo.to(("land", self.turn), 0.0, 1.0, 40.0);
@@ -1897,6 +1950,14 @@ impl Ui {
         }
         self.scroll_bar(c, p, self.content, self.scroll);
         self.pick_bar(c, p);
+    }
+
+    /// How many clips there are, and how much space they need.
+    fn space(&self) -> String {
+        if self.clips.is_empty() {
+            return "No clips".into();
+        }
+        format!("{}, {}", clips_name(self.clips.len()), size_name(self.clips.iter().map(|c| c.bytes).sum()))
     }
 
     /// The first moment of a view.
@@ -1973,6 +2034,10 @@ impl Ui {
             c.fill(b, 14.0, C(0x1b1b1b, 1.0));
             c.ring(b.grow(-0.5), 13.5, wa(0.16), 1.0);
             let (big, small) = match list.as_slice() {
+                l if self.limit_ask.is_some() => {
+                    let gb = self.limit_ask.unwrap_or(0);
+                    (if l.len() == 1 { "Delete the oldest clip?".into() } else { format!("Delete the {} oldest clips?", l.len()) }, format!("More than {gb} GB. They go to the recycle bin"))
+                }
                 [p] => ("Delete this clip?".to_string(), self.clips.iter().find(|x| x.path == *p).map_or(String::new(), title)),
                 l => (format!("Delete {} clips?", l.len()), "They go to the recycle bin".to_string()),
             };
@@ -2134,7 +2199,8 @@ impl Ui {
             }
             Menu::Pill => {
                 let on = self.state != 4;
-                (208.0, vec![key("Save clip", icons::MOVIE, Act::Save, "S"), key(if on { "Pause recording" } else { "Resume recording" }, if on { icons::PLAYER_PAUSE } else { icons::PLAYER_PLAY }, Act::Pause, "P")])
+                let film = self.film.is_some();
+                (208.0, vec![key("Save clip", icons::MOVIE, Act::Save, "S"), key(if film { "Stop recording" } else { "Start recording" }, if film { icons::PLAYER_STOP } else { icons::PLAYER_RECORD }, Act::Record, "R"), key(if on { "Pause replay" } else { "Resume replay" }, if on { icons::PLAYER_PAUSE } else { icons::PLAYER_PLAY }, Act::Pause, "P")])
             }
             Menu::Sort => {
                 let mut v = vec![Line::Head("Sort")];
@@ -2380,7 +2446,16 @@ impl Ui {
     /// The picture of the open clip, as large as possible in `area`. Returns its place.
     /// The last picture stays until the clip has its own one. So there is never a black moment.
     unsafe fn video(&mut self, c: &Canvas, area: R, rad: f32) -> R {
-        let now = self.player.as_ref().and_then(|p| p.frame.as_ref());
+        let mut now = self.player.as_ref().and_then(|p| p.frame.as_ref());
+        // The first picture of a clip goes to the graphics card in small steps. Until then the last picture stays, if there is one.
+        if let (Some(i), true) = (now, self.loaded_nr != self.open_nr && !self.hwnd.is_invalid()) {
+            if c.load("video", i, Some(3.0)) {
+                self.loaded_nr = self.open_nr;
+            } else {
+                now = None;
+                self.mo.busy = true;
+            }
+        }
         let old = fit(area, self.last_pic.as_ref().or(now));
         let v = fit(area, now.or(self.last_pic.as_ref()));
         let k = if self.last_pic.is_none() { 1.0 } else { self.mo.on(("pic", self.open_nr), now.is_some(), 28.0) };
@@ -3145,7 +3220,7 @@ impl Ui {
                 ("Restarts after errors", none(t("fails"))),
             ]);
         }
-        if let Some(free) = free_space(&self.s.folder) {
+        if let Some(free) = media::free_space(&self.s.folder) {
             last.push(("Free space for clips", size_name(free)));
         }
         out.push((if runs { 1 } else { 0 }, "Program", last));
@@ -3186,13 +3261,14 @@ impl Ui {
         let sound = self.mo.on("devsound", s.desktop_audio, 36.0);
         let mic = self.mo.on("devmic", s.mic, 36.0);
         let spot = self.mo.on("popupspot", s.popup, 36.0);
-        let groups: [(usize, &str, &[(&'static str, &str)]); 8] = [
+        let groups: [(usize, &str, &[(&'static str, &str)]); 9] = [
             (0, "Clip lengths", &[(icons::KEYBOARD, "Keys")]),
+            (0, "Recording", &[(icons::KEYBOARD, "Start and stop")]),
             (0, "Screen", &[("", "Screens"), (icons::SPARKLES, "Automatic")]),
-            (0, "Recording", &[(icons::GAUGE, "Preset"), (icons::DEVICE_DESKTOP, "Resolution"), (icons::MOVIE, "Frame rate"), (icons::SPARKLES, "Quality"), (icons::STACK_2, "Replay")]),
+            (0, "Video", &[(icons::GAUGE, "Preset"), (icons::DEVICE_DESKTOP, "Resolution"), (icons::MOVIE, "Frame rate"), (icons::SPARKLES, "Quality"), (icons::STACK_2, "Replay")]),
             (0, "After a save", &[(icons::BELL, "Popup"), (icons::LAYOUT_SIDEBAR, "Popup position"), (icons::MUSIC, "Sound")]),
             (1, "Sound", &[(icons::VOLUME, "Desktop sound"), (icons::HEADSET, "Sound device"), (icons::MICROPHONE, "Microphone"), (icons::ADJUSTMENTS_HORIZONTAL, "Microphone device")]),
-            (1, "Clips", &[(icons::TAG, "Clip names"), (icons::CURSOR_TEXT, "Text"), (icons::CALENDAR, "Date"), (icons::EYE, "Example"), (icons::FOLDER, "Folder"), (icons::DEVICE_GAMEPAD_2, "A folder for each game"), (icons::BRAND_DISCORD, "Discord limit")]),
+            (1, "Clips", &[(icons::TAG, "Clip names"), (icons::CURSOR_TEXT, "Text"), (icons::CALENDAR, "Date"), (icons::EYE, "Example"), (icons::FOLDER, "Folder"), (icons::DEVICE_GAMEPAD_2, "A folder for each game"), (icons::BRAND_DISCORD, "Discord limit"), (icons::CHART_BAR, "Used space"), (icons::DATABASE, "Storage limit")]),
             (1, "Games", &[(icons::DEVICE_GAMEPAD_2, "Games")]),
             (1, "Program", &[(icons::POWER, "Start with Windows"), (icons::BRAND_DISCORD, "Discord status"), (icons::REFRESH, "Look for updates"), (icons::DOWNLOAD, "Version"), (icons::CHART_BAR, "Technical values")]),
         ];
@@ -3291,6 +3367,24 @@ impl Ui {
                 c.text(name, r(x + 46.0, ry - 0.5, 160.0, ROW), 13.5, false, Al::L, TEXT);
                 let (right, cy) = (x + w - 12.0, ry + 10.0);
                 match *name {
+                    "Start and stop" => {
+                        let (wait, key) = (self.capture_key == Some(RECORD_KEY), s.record());
+                        // The cross takes the key away. Then the row has no cross.
+                        let there = self.mo.on("reckey", key.is_some(), 36.0);
+                        let was = std::mem::replace(&mut self.ghost, key.is_none());
+                        let g = r(right - 30.0, cy, 32.0, 32.0);
+                        c.group(there, 0.0, 1.0, g, || self.icon_button(c, g, icons::X, Act::RecordKeyGone));
+                        self.ghost = was;
+                        let t = if wait { "Key or mouse".to_string() } else { key.map_or("Set a key".to_string(), |k| k.name()) };
+                        let bw = self.mo.px("reckeyw", (c.g.text_width(&t, 13.0, true) + 28.0).max(56.0), 36.0);
+                        let b = r(right - 36.0 * there - bw, cy, bw, 32.0);
+                        self.button(c, b, None, &t, Act::Hotkey(RECORD_KEY), false);
+                        let ring = self.mo.on("reckeyring", wait, 36.0);
+                        c.ring(b.grow(-0.5), 7.5, wa(0.6 * ring), 1.0);
+                        // Another program has this key.
+                        let bad = self.mo.on("reckeyred", self.record_bad && key.is_some() && !wait, 36.0);
+                        c.ring(b.grow(-0.5), 7.5, C(RED.0, 0.9 * bad), 1.0);
+                    }
                     "Preset" => {
                         let l: Vec<(u32, &str)> = settings::PRESETS.iter().map(|q| (q.0, q.1)).collect();
                         self.seg(c, right, cy, &l, preset, &Act::Preset)
@@ -3334,6 +3428,11 @@ impl Ui {
                         let v = if s.height == 0 { 0 } else { near(&HEIGHTS[1..], s.height) };
                         self.seg(c, right, cy, &HEIGHTS, v, &Act::Height)
                     }
+                    "Used space" => {
+                        let t = self.space();
+                        c.text(&t, r(x + 150.0, ry - 0.5, right - x - 150.0, ROW), 13.0, false, Al::R, SUB);
+                    }
+                    "Storage limit" => self.seg(c, right, cy, &tidy::LIMITS, near(&tidy::LIMITS, s.limit_gb), &Act::Limit),
                     "Discord limit" => self.seg(c, right, cy, &crate::share::LIMITS, near(&crate::share::LIMITS, s.discord_mb), &Act::DiscordMb),
                     "Frame rate" => self.seg(c, right, cy, &RATES, near(&RATES, s.fps), &Act::Fps),
                     "Quality" => {
@@ -3587,7 +3686,7 @@ impl Ui {
         }
         self.wanted.fetch_add(1, Ordering::Relaxed);
         if let (true, Some(p)) = (film(v.page), &v.clip) {
-            self.player = Player::open(p, self.hwnd, WM_PLAYER).ok();
+            self.player = Some(Player::open(p, self.hwnd, WM_PLAYER));
             if let Some(q) = &self.player {
                 q.volume(self.s.volume);
                 if let Some(t) = from {
@@ -3670,7 +3769,7 @@ impl Ui {
     fn save_favs(&mut self) {
         let mut v: Vec<String> = self.favs.iter().map(|p| p.display().to_string()).collect();
         v.sort();
-        if std::fs::write(Settings::favorites_path(), v.join("\r\n")).is_err() {
+        if settings::write_whole(&Settings::favorites_path(), &v.join("\r\n")).is_err() {
             self.fail("Favorite not saved");
         }
     }
@@ -3812,11 +3911,15 @@ impl Ui {
                 }
             }
         }
-        // The new version starts, but not in the middle of a clip that the user began after the click.
-        if self.restart && !self.saving && self.sharing.is_none() {
+        self.new_version();
+        self.redraw();
+    }
+
+    /// The new version starts, but not in the middle of a clip or a recording that the user began after the click.
+    unsafe fn new_version(&self) {
+        if self.restart && !self.saving && self.sharing.is_none() && self.film.is_none() {
             let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
         }
-        self.redraw();
     }
 
     fn rescan(&mut self) {
@@ -3834,6 +3937,15 @@ impl Ui {
         self.clips = v;
     }
 
+    /// While a recording goes on: one picture for each second, exactly when the time in the button changes.
+    unsafe fn next_second(&self) {
+        if let Some(ms) = self.film_now() {
+            SetTimer(self.hwnd, 5, 1005 - ms % 1000, None);
+        } else {
+            let _ = KillTimer(self.hwnd, 5);
+        }
+    }
+
     unsafe fn refresh(&mut self) {
         let state = tray_window().map_or(0, |t| SendMessageW(t, WM_APP_STATUS, WPARAM(0), LPARAM(0)).0);
         // What the button must also tell.
@@ -3844,8 +3956,12 @@ impl Ui {
             self.ask_values();
             values = self.view.page == Page::Values || was.as_ref() != self.stats.get("screen");
         }
-        let old = (self.filled.map(|f| f / 1000), self.trouble);
+        let old = (self.filled.map(|f| f / 1000), self.trouble, self.film.is_some(), self.record_bad);
         (self.filled, self.trouble) = (None, None);
+        // 0 = no recording. An older recorder gives that answer too.
+        self.film = Some(ask(5)).filter(|f| *f > 0).map(|f| f as u32 - 1);
+        self.film_at = Instant::now();
+        self.record_bad = ask(6) == 2;
         if state == 2 {
             let ms = ask(1);
             self.filled_at = Instant::now();
@@ -3858,7 +3974,9 @@ impl Ui {
             self.keys_bad = 0;
         }
         // The count goes on also when another window has the focus: one picture per second, only until the buffer is full.
-        let now = (self.filled.map(|f| f / 1000), self.trouble);
+        let now = (self.filled.map(|f| f / 1000), self.trouble, self.film.is_some(), self.record_bad);
+        self.next_second();
+        self.new_version();
         let told = old != now;
         let new = media::scan(&self.s.folder);
         let same = new.len() == self.clips.len() && new.iter().zip(&self.clips).all(|(a, b)| a.path == b.path && a.bytes == b.bytes);
@@ -3903,6 +4021,9 @@ impl Ui {
                 self.look_for_update()
             }
             0 | 1 => (self.asked_save, self.saved) = (None, Some((what == 1, Instant::now()))),
+            5 => self.say("Recording saved"),
+            6 => self.fail("Recording not possible"),
+            7 => self.fail("Recording not ready yet, it is safe"),
             2 => (self.asked_save, self.saved) = (Some(Instant::now()), None),
             _ => {}
         }
@@ -3915,7 +4036,12 @@ impl Ui {
             return;
         }
         let moved = n.folder != self.s.folder;
+        // A recording must not end because of a setting.
+        let later = self.film.is_some() && self.s.restarts(&n);
         self.s = n;
+        if later {
+            self.say("Starts after the recording");
+        }
         if self.s.save().is_err() {
             self.fail("Settings not saved");
         }
@@ -4127,7 +4253,7 @@ impl Ui {
             return;
         }
         // The player holds the file open.
-        self.player = None;
+        self.player.take().map(Player::close);
         if new.exists() {
             self.fail("Name is in use");
         } else if std::fs::rename(&old, &new).is_ok() {
@@ -4161,8 +4287,8 @@ impl Ui {
         let mut pics = self.pictures(&list);
         let was = if film { order.clone() } else { self.found() };
         let (view, pos) = (self.view.clone(), self.player.as_ref().map_or(0.0, |p| p.pos()));
-        self.player = None;
-        let files = media::recycle(&list);
+        self.player.take().map(Player::close);
+        let files = media::recycle(&list, self.limit_ask.is_some());
         let gone: Vec<&PathBuf> = list.iter().filter(|p| !p.exists()).collect();
         self.back.retain(|v| v.clip.as_ref().map_or(true, |p| !gone.contains(&p)));
         self.forward.retain(|v| v.clip.as_ref().map_or(true, |p| !gone.contains(&p)));
@@ -4294,6 +4420,15 @@ impl Ui {
                 }
                 None => open_window(&[]),
             },
+            Act::Record => {
+                if let Some(t) = tray_window() {
+                    let _ = PostMessageW(t, crate::app::WM_APP_COMMAND, WPARAM(crate::app::CMD_RECORD), LPARAM(0));
+                }
+            }
+            Act::RecordKeyGone => {
+                self.capture_key = None;
+                n.record_vk = 0;
+            }
             Act::Pause => {
                 if let Some(t) = tray_window() {
                     let _ = PostMessageW(t, WM_APP_PAUSE, WPARAM(0), LPARAM(0));
@@ -4355,7 +4490,7 @@ impl Ui {
             Act::DeletePicked => {
                 let l: Vec<PathBuf> = self.clips.iter().map(|c| c.path.clone()).filter(|p| self.picked.contains(p)).collect();
                 if !l.is_empty() {
-                    self.confirm = Some(l);
+                    (self.confirm, self.limit_ask) = (Some(l), None);
                 }
             }
             Act::Delete(p) if self.picked.contains(&p) => return self.act(Act::DeletePicked),
@@ -4363,10 +4498,13 @@ impl Ui {
                 if let Some(q) = &self.player {
                     q.play(false);
                 }
-                self.confirm = Some(vec![p]);
+                (self.confirm, self.limit_ask) = (Some(vec![p]), None);
             }
             Act::Yes => {
                 if let Some(l) = self.confirm.take() {
+                    if let Some(v) = self.limit_ask {
+                        n.limit_gb = v;
+                    }
                     self.delete(l);
                 }
             }
@@ -4450,6 +4588,19 @@ impl Ui {
                 }
             }
             Act::DiscordMb(v) => n.discord_mb = v,
+            Act::Limit(v) if v == n.limit_gb => {}
+            Act::Limit(v) => {
+                let l = tidy::list(&self.clips, v, &|p| self.favs.contains(p));
+                if l.is_empty() {
+                    n.limit_gb = v;
+                    if v > 0 {
+                        self.say("The oldest clips make room, favorites stay");
+                    }
+                } else {
+                    // Nothing goes away without a question.
+                    (self.confirm, self.limit_ask) = (Some(l), Some(v));
+                }
+            }
             Act::Show(p) => media::show_in_folder(&p),
             Act::Play => {
                 let cut = self.cut;
@@ -4498,6 +4649,7 @@ impl Ui {
                         // The player holds the file open. Its picture stays.
                         if let Some(q) = self.player.take() {
                             self.last_pic = q.frame.clone().or(self.last_pic.take());
+                            q.close();
                             if let Some(s) = &self.surf {
                                 s.forget("last");
                             }
@@ -4578,7 +4730,9 @@ impl Ui {
             Act::Look => self.look_for_update(),
             Act::Update => {
                 // The program starts again after an update. That must not end a clip in the middle.
-                if self.saving || self.sharing.is_some() || self.asked_save.is_some() {
+                if self.film.is_some() {
+                    self.say("Stop the recording first");
+                } else if self.saving || self.sharing.is_some() || self.asked_save.is_some() {
                     self.say("Wait for the clip first");
                 } else if let update::State::New(v) = self.update.clone() {
                     self.update = update::State::Loading(v.clone(), 0.0);
@@ -4704,8 +4858,20 @@ impl Ui {
             self.capture_key = None;
             if k != VK_ESCAPE {
                 let mut n = self.s.clone();
-                n.set_key(i, vk, alt as u32 | (ctrl as u32) << 1 | (shift as u32) << 2);
-                self.apply(n);
+                let mods = alt as u32 | (ctrl as u32) << 1 | (shift as u32) << 2;
+                let used = |k: settings::Key| (k.vk, k.mods) == (vk, mods);
+                // One key cannot do both things.
+                if i == RECORD_KEY && n.keys().into_iter().any(used) {
+                    self.fail("This key saves clips");
+                } else if i != RECORD_KEY && n.record().map_or(false, used) {
+                    self.fail("This key is for recordings");
+                } else if i == RECORD_KEY {
+                    (n.record_vk, n.record_mods) = (vk, mods);
+                    self.apply(n);
+                } else {
+                    n.set_key(i, vk, mods);
+                    self.apply(n);
+                }
             }
             return self.redraw();
         }
@@ -5064,7 +5230,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             ui.key(if matches!(msg, WM_MBUTTONDOWN | WM_MBUTTONDBLCLK) { 4 } else { 4 + (wp.0 >> 16 & 0xffff) as u32 });
         }
         WM_MBUTTONUP => ui.key_mouse = false,
-        WM_XBUTTONUP if std::mem::take(&mut ui.key_mouse) || ui.s.keys().iter().any(|k| k.vk == 4 + (wp.0 >> 16 & 0xffff) as u32) => {}
+        WM_XBUTTONUP if std::mem::take(&mut ui.key_mouse) || ui.s.keys().iter().chain(&ui.s.record()).any(|k| k.vk == 4 + (wp.0 >> 16 & 0xffff) as u32) => {}
         WM_XBUTTONUP => ui.act(if wp.0 >> 16 & 0xffff == 1 { Act::Back } else { Act::Forward }),
         WM_MOUSEWHEEL => {
             ui.menu = None;
@@ -5105,6 +5271,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER if wp.0 == 2 => ui.step(),
         WM_TIMER if wp.0 == 3 => ui.spin_step(),
+        WM_TIMER if wp.0 == 5 => {
+            ui.redraw();
+            ui.next_second();
+        }
         WM_TIMER => ui.refresh(),
         WM_PLAYER => ui.player_event(),
         WM_WORKER => ui.worker_results(),
@@ -5162,7 +5332,8 @@ pub fn run(updated: bool) {
         run_loop(hwnd, None);
         // From here on no file changes its place any more.
         let _files = update::FILES.lock();
-        if (*UI).restart {
+        // The user closed the window during a recording: the new version comes with the next start of the program.
+        if (*UI).restart && (*UI).film.is_none() {
             update::restart((*UI).state);
         }
     }
@@ -5532,7 +5703,9 @@ pub fn shots(out: &Path, clips: &Path) {
             (ui.filled, ui.trouble) = (filled, trouble);
             snap(&mut ui, &format!("15-state-{n}.png"), MIN.0, MIN.1);
         }
-        (ui.filled, ui.trouble) = (None, None);
+        (ui.filled, ui.trouble, ui.film) = (None, None, Some(754_000));
+        snap(&mut ui, "15-state-e.png", MIN.0, MIN.1);
+        ui.film = None;
         ui.state = 0;
         snap(&mut ui, "10-empty-not-running.png", w, h);
 
@@ -5566,15 +5739,15 @@ pub fn shots(out: &Path, clips: &Path) {
         let c = s.canvas(g);
         s.rt.BeginDraw();
         c.clear(C(0x3d4a55, 1.0));
-        for (i, state) in [2, crate::app::PAUSED].into_iter().enumerate() {
+        for (i, (state, film)) in [(2, 754_001), (crate::app::PAUSED, 0)].into_iter().enumerate() {
             c.set_origin(i as f32 * pw / 2.0, 0.0);
-            Tray { logo: tray::logo(g, K), state, autostart: i == 0, s: ui.s.clone(), at: Some(1), mo: Motion::new(true) }.draw(&c);
+            Tray { logo: tray::logo(g, K), state, film, autostart: i == 0, s: ui.s.clone(), at: Some(1), mo: Motion::new(true) }.draw(&c);
         }
         s.rt.EndDraw(None, None).expect("draw");
         ui.g.save_png(&bmp, &out.join("14-tray-menu.png")).expect("png");
 
         // All popups on one picture, on a bright and dark ground like a game.
-        let (pw, ph) = (640.0, 430.0);
+        let (pw, ph) = (640.0, 630.0);
         let (bmp, s) = ui.g.offscreen((pw * K) as u32, (ph * K) as u32, K).expect("offscreen");
         let c = s.canvas(&ui.g);
         s.rt.BeginDraw();
@@ -5582,8 +5755,8 @@ pub fn shots(out: &Path, clips: &Path) {
         c.fill_v(r(0.0, 0.0, pw, ph), 0.0, C(0x8496a3, 1.0), C(0x28323a, 1.0));
         use toast::{Kind, Toast};
         let img = ui.imgs.get(&first).cloned();
-        for (i, kind) in [Kind::Saved, Kind::Ready, Kind::Failed, Kind::Hotkey, Kind::Stopped, Kind::Again, Kind::Update].into_iter().enumerate() {
-            let t = Toast { kind, img: img.clone(), len: Some(30.0), hotkey: "F8".into(), keys: "F8 30 s, F9 2 min".into() };
+        for (i, kind) in [Kind::Saved, Kind::Ready, Kind::Failed, Kind::Hotkey, Kind::Stopped, Kind::Again, Kind::Update, Kind::Filming, Kind::Filmed, Kind::FilmFull, Kind::FilmFailed, Kind::FilmKept].into_iter().enumerate() {
+            let t = Toast { kind, img: img.clone(), len: Some(30.0), hotkey: "F8".into(), keys: "F8 30 s, F9 2 min".into(), record: Some("Ctrl+F8".into()) };
             let (x, y) = (16.0 + (i % 2) as f32 * 300.0, 4.0 + (i / 2) as f32 * 100.0);
             c.set_origin(x, y);
             t.draw(&c);
@@ -5651,6 +5824,7 @@ mod tests {
             ui.s.clip_seconds = 599;
             ui.s.games = vec![("C:\\a\\a long file name of a game.exe".into(), "A long name".into()), ("C:\\b.exe".into(), "B".into())];
             ui.trouble = Some(Pill::Key);
+            (ui.film, ui.record_bad) = (Some(36_000_000), true);
             ui.update = update::State::New("10.20.30".into());
             for i in 0..9 {
                 ui.screens.push(screens::Screen { name: format!("\\\\.\\DISPLAY{i}"), id: i.to_string(), model: "A monitor with a long name".into(), at: (i * 1920, i % 2 * 1080, 1920, 1080), hz: 60 });
@@ -5741,8 +5915,22 @@ mod tests {
 
     #[track_caller]
     unsafe fn place(f: impl Fn(&Act) -> bool) -> R {
-        (*UI).paint();
-        (*UI).hits.iter().rev().find(|h| f(&h.1)).expect("place not found").0
+        let ui = &mut *UI;
+        ui.paint();
+        let see = |ui: &Ui| ui.hits.iter().rev().find(|h| f(&h.1)).map(|h| h.0);
+        // Outside of the window: scroll until it is there, as a user does.
+        let mut y = 0.0;
+        while see(ui).is_none() && y < ui.content {
+            ui.scroll_to = y;
+            ui.clamp_scroll();
+            let t = Instant::now();
+            while (ui.scroll - ui.scroll_to).abs() > 0.5 && t.elapsed().as_millis() < 1000 {
+                pump(10);
+                ui.paint();
+            }
+            y += 200.0;
+        }
+        see(ui).expect("place not found")
     }
 
     #[track_caller]
@@ -5849,6 +6037,63 @@ mod tests {
                 ui.paint();
                 STEP.with(|s| s.set(s.get() + t.elapsed().as_secs_f32() * 1000.0 / 60.0));
             }) * 0.0 + STEP.with(|s| s.get()));
+            let _ = DestroyWindow(h);
+        }
+    }
+
+    /// The first view change right after the start, as after a click on the tray icon. `OPENCLIP_PAGE` = editor or settings.
+    #[test]
+    #[ignore]
+    fn first_change() {
+        unsafe {
+            let dir = PathBuf::from(std::env::var("OPENCLIP_TEST_CLIPS").expect("OPENCLIP_TEST_CLIPS"));
+            let page = if std::env::var("OPENCLIP_PAGE").map_or(false, |p| p == "settings") { Page::Settings } else { Page::Editor };
+            let t = Instant::now();
+            let mut last = 0.0;
+            let mut lap = |name: &str| {
+                let now = t.elapsed().as_secs_f32() * 1000.0;
+                println!("{:>7.1} ms  {name}", now - last);
+                last = now;
+            };
+            let h = create().expect("window");
+            lap("window");
+            let ui = &mut *UI;
+            ui.s = Settings { folder: dir, volume: 0, ..Default::default() };
+            ui.rescan();
+            lap("clips");
+            ui.paint();
+            lap("first picture");
+            ui.act(Act::Go(page));
+            lap("change of the view");
+            for i in 0..60 {
+                let a = Instant::now();
+                let mut m = MSG::default();
+                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                    let b = Instant::now();
+                    DispatchMessageW(&m);
+                    if b.elapsed().as_millis() > 12 {
+                        println!("   message {:#x} {}: {:.1} ms", m.message, m.wParam.0, b.elapsed().as_secs_f32() * 1000.0);
+                    }
+                }
+                let b = a.elapsed();
+                ui.paint();
+                if a.elapsed().as_millis() > 12 {
+                    println!("   picture {i}: messages {:.1} ms, all {:.1} ms", b.as_secs_f32() * 1000.0, a.elapsed().as_secs_f32() * 1000.0);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+            lap("60 pictures");
+            ui.act(Act::Go(Page::Library));
+            lap("back to the library");
+            // To the editor and away at once: the player is not ready yet.
+            for _ in 0..5 {
+                ui.act(Act::Go(Page::Editor));
+                ui.paint();
+                ui.act(Act::Go(Page::Settings));
+                ui.paint();
+            }
+            lap("ten fast changes, with pictures");
+            pump(500);
             let _ = DestroyWindow(h);
         }
     }
@@ -6080,9 +6325,9 @@ mod tests {
                 g.save_png(&bmp, &out.join(name)).unwrap();
             };
             let (keys, img, len) = (ui.s.clone(), ui.imgs.get(&first).cloned(), ui.clips[0].len);
-            alone("tray.png", tray::W + 2.0 * tray::PAD, tray::H + 2.0 * tray::PAD, &mut |c| Tray { logo: tray::logo(g, 2.0), state: 2, autostart: true, s: keys.clone(), at: Some(0), mo: Motion::new(true) }.draw(c));
+            alone("tray.png", tray::W + 2.0 * tray::PAD, tray::H + 2.0 * tray::PAD, &mut |c| Tray { logo: tray::logo(g, 2.0), state: 2, film: 0, autostart: true, s: keys.clone(), at: Some(0), mo: Motion::new(true) }.draw(c));
             for (name, kind) in [("saved.png", Kind::Saved), ("ready.png", Kind::Ready)] {
-                alone(name, toast::W + 2.0 * toast::PAD, toast::H + 2.0 * toast::PAD, &mut |c| Toast { kind, img: img.clone(), len: len.map(|l| l as _), hotkey: "F8".into(), keys: keys.keys_text() }.draw(c));
+                alone(name, toast::W + 2.0 * toast::PAD, toast::H + 2.0 * toast::PAD, &mut |c| Toast { kind, img: img.clone(), len: len.map(|l| l as _), hotkey: "F8".into(), keys: keys.keys_text(), record: None }.draw(c));
             }
             let (pad, high, size) = (tray::PAD, 120.0, (ui.w, ui.h));
             (ui.has, ui.parts) = ([true; 3], [(0.8, true), (0.55, true), (1.0, true)]);
@@ -6619,6 +6864,26 @@ mod tests {
             ui.delete(files.to_vec());
             assert!(files.iter().all(|p| !p.exists()));
             settle();
+            let new = ui.clips[0].clone();
+            let (old, copy) = (new.path.clone(), dir.join("limit.mp4"));
+            std::fs::copy(&old, &copy).unwrap();
+            ui.refresh();
+            settle();
+            let new = Clip { path: copy, ..new };
+            // The storage limit: enough space is no question, too little space is one.
+            ui.act(Act::Limit(250));
+            assert!(ui.confirm.is_none() && Settings::load().limit_gb == 250);
+            (ui.confirm, ui.limit_ask) = (Some(vec![new.path.clone()]), Some(20));
+            settle();
+            click(h, |a| *a == Act::No);
+            assert!(new.path.exists() && ui.s.limit_gb == 250);
+            (ui.confirm, ui.limit_ask) = (Some(vec![new.path.clone()]), Some(20));
+            settle();
+            click(h, |a| *a == Act::Yes);
+            assert!(!new.path.exists() && Settings::load().limit_gb == 20 && ui.undo.is_some());
+            settle();
+            ui.act(Act::Limit(0));
+            ui.undo = None;
             // A drag inside the window does nothing.
             let q = place(|a| matches!(a, Act::Open(_)));
             mouse(h, WM_LBUTTONDOWN, q.x + 60.0, q.y + 60.0);
@@ -6772,9 +7037,14 @@ mod tests {
             click(h, |a| *a == Act::Go(Page::Editor));
             assert_eq!((ui.view.page, ui.view.clip.as_ref()), (Page::Editor, Some(&first)));
             settle();
-            pump(2000);
+            // A busy computer needs longer.
+            let t = Instant::now();
+            while !(ui.player.as_ref().unwrap().frame.is_some() && ui.strip.iter().all(|s| s.1.is_some()) && ui.wave.len() == 240) && t.elapsed().as_secs() < 15 {
+                pump(50);
+                ui.paint();
+            }
             let len = ui.length();
-            assert!(ui.player.as_ref().unwrap().frame.is_some() && ui.strip.iter().all(|s| s.1.is_some()) && ui.wave.len() == 240 && len > 3.0, "player");
+            assert!(ui.player.as_ref().unwrap().frame.is_some() && ui.strip.iter().all(|s| s.1.is_some()) && ui.wave.len() == 240 && len > 3.0, "player: {} of {} pictures, sound {}, length {len}", ui.strip.iter().filter(|s| s.1.is_some()).count(), ui.strip.len(), ui.wave.len());
             click(h, |a| *a == Act::Play);
             let t = Instant::now();
             while ui.player.as_ref().unwrap().pos() < 0.3 && t.elapsed().as_secs() < 15 {
@@ -6815,6 +7085,10 @@ mod tests {
                 }
                 println!("saved after {} ms", t.elapsed().as_millis());
                 pump(700);
+                while (*UI).player.as_ref().map_or(true, |p| p.frame.is_none()) && t.elapsed().as_secs() < 25 {
+                    pump(50);
+                    (*UI).paint();
+                }
                 settle();
             };
             click(h, |a| *a == Act::SaveMenu);

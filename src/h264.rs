@@ -240,48 +240,156 @@ impl StreamInfo {
     }
 }
 
+/// Gives one frame for each 1/fps, from the frames that the encoder made. It works on a clip, and on a recording that
+/// is still going on.
+pub struct Filler {
+    info: StreamInfo,
+    frame_num: u32,
+    /// Repeat frames came before, so the frames up to the next keyframe need new numbers.
+    shifted: bool,
+    /// The number of the next frame.
+    next: u64,
+    /// Show the keyframe of a still screen again after this number of frames, so a jump in a long file stays fast.
+    /// 0 = never.
+    again: u64,
+    /// The keyframe that is on the screen now, and its number.
+    still: Option<(crate::ring::Data, u64)>,
+}
+
+impl Filler {
+    pub fn new(info: StreamInfo, again: u64) -> Filler {
+        Filler { info, frame_num: 0, shifted: false, next: 0, again, still: None }
+    }
+
+    /// The next frame of the encoder. The places before it get repeat frames.
+    pub fn push(&mut self, f: &Frame, out: &mut Vec<Frame>) {
+        if self.next > 0 {
+            self.to(f.index, out);
+        }
+        let mut data = f.data.clone();
+        if f.key {
+            self.frame_num = 0;
+            self.shifted = false;
+        } else {
+            self.frame_num = (self.frame_num + 1) % self.info.max_frame_num();
+            if self.shifted {
+                // When the disk gives nothing, the save tells it.
+                if let Some(d) = f.data.read().ok().and_then(|d| self.info.renumber(&d, self.frame_num)) {
+                    data = d.into();
+                }
+            }
+        }
+        self.still = (f.key && self.again > 0).then(|| (f.data.clone(), f.index));
+        self.next = f.index + 1;
+        out.push(Frame { data, key: f.key, index: f.index });
+    }
+
+    /// The screen did not change up to frame `end` (not included).
+    pub fn to(&mut self, end: u64, out: &mut Vec<Frame>) {
+        while self.next < end {
+            let index = self.next;
+            self.next += 1;
+            self.shifted = true;
+            if let Some((data, at)) = self.still.as_mut().filter(|s| index - s.1 >= self.again) {
+                *at = index;
+                self.frame_num = 0;
+                out.push(Frame { data: data.clone(), key: true, index });
+                continue;
+            }
+            self.frame_num = (self.frame_num + 1) % self.info.max_frame_num();
+            out.push(Frame { data: self.info.repeat_frame(self.frame_num).into(), key: false, index });
+        }
+    }
+}
+
+/// When the screen did not change between the keyframe and the wanted start,
+/// the keyframe can be the picture at the start. The frames between are not necessary.
+pub fn first_index(frames: &[Frame], start: u64, end: u64) -> u64 {
+    let first = frames[0].index;
+    if start > first && frames.get(1).map_or(true, |f| f.index > start) {
+        return start.min(end.saturating_sub(1)).max(first);
+    }
+    first
+}
+
 /// Make the final frame list of a clip: one frame for each 1/fps from the first frame to `end` (not included).
 /// `frames` are the encoded frames (the first is a keyframe). `start` is the wanted first frame number.
 /// Without `info` the list is returned as it is, and missing frames stay missing.
-pub fn fill(frames: Vec<Frame>, start: u64, end: u64, info: Option<&StreamInfo>) -> Vec<Frame> {
+pub fn fill(mut frames: Vec<Frame>, start: u64, end: u64, info: Option<&StreamInfo>) -> Vec<Frame> {
     let Some(info) = info else { return frames };
     if frames.is_empty() {
         return frames;
     }
     let mut out = Vec::with_capacity((end.saturating_sub(frames[0].index)) as usize + 1);
-    // When the screen did not change between the keyframe and the wanted start,
-    // the keyframe can be the picture at the start. The frames between are not necessary.
-    let mut first = frames[0].index;
-    if start > first && frames.get(1).map_or(true, |f| f.index > start) {
-        first = start.min(end.saturating_sub(1)).max(first);
-    }
-    let mut frame_num = 0u32;
-    let mut shifted = false;
-    for (i, f) in frames.iter().enumerate() {
-        let index = if i == 0 { first } else { f.index };
-        if f.key {
-            frame_num = 0;
-            shifted = false;
-            out.push(Frame { data: f.data.clone(), key: true, index });
-        } else {
-            frame_num = (frame_num + 1) % info.max_frame_num();
-            let data = if shifted {
-                // When the disk gives nothing, the save tells it.
-                match f.data.read().ok().and_then(|d| info.renumber(&d, frame_num)) {
-                    Some(d) => d.into(),
-                    None => f.data.clone(),
-                }
-            } else {
-                f.data.clone()
-            };
-            out.push(Frame { data, key: false, index });
-        }
-        let next = frames.get(i + 1).map_or(end, |n| n.index);
-        for missing in index + 1..next {
-            frame_num = (frame_num + 1) % info.max_frame_num();
-            shifted = true;
-            out.push(Frame { data: info.repeat_frame(frame_num).into(), key: false, index: missing });
-        }
-    }
+    frames[0].index = first_index(&frames, start, end);
+    let mut filler = Filler::new(info.clone(), 0);
+    frames.iter().for_each(|f| filler.push(f, &mut out));
+    filler.to(end, &mut out);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `fill` as it was before `Filler`, all frames at the same time.
+    fn old(frames: &[Frame], start: u64, end: u64, info: &StreamInfo) -> Vec<Frame> {
+        let mut out = vec![];
+        let mut first = frames[0].index;
+        if start > first && frames.get(1).map_or(true, |f| f.index > start) {
+            first = start.min(end.saturating_sub(1)).max(first);
+        }
+        let (mut num, mut shifted) = (0u32, false);
+        for (i, f) in frames.iter().enumerate() {
+            let index = if i == 0 { first } else { f.index };
+            if f.key {
+                (num, shifted) = (0, false);
+                out.push(Frame { data: f.data.clone(), key: true, index });
+            } else {
+                num = (num + 1) % info.max_frame_num();
+                let new = if shifted { f.data.read().ok().and_then(|d| info.renumber(&d, num)) } else { None };
+                out.push(Frame { data: new.map_or(f.data.clone(), |d| d.into()), key: false, index });
+            }
+            for missing in index + 1..frames.get(i + 1).map_or(end, |n| n.index) {
+                num = (num + 1) % info.max_frame_num();
+                shifted = true;
+                out.push(Frame { data: info.repeat_frame(num).into(), key: false, index: missing });
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn filler_is_the_same_as_before() {
+        let sps = [0x67, 0x64, 0x00, 0x2a, 0xac, 0x2b, 0x40, 0x3c, 0x01, 0x13, 0xf2, 0xe0, 0x2d, 0x40, 0x00, 0x00, 0x50, 0x00, 0x00, 0x3e, 0x80, 0x00, 0x1d, 0x4c, 0x00, 0xf1, 0xc2, 0xaa];
+        let info = StreamInfo::parse(&sps, &[0x68, 0xee, 0x3c, 0xb0]).expect("info");
+        let mut seed = 7u32;
+        let mut dice = |n: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) % n
+        };
+        let same = |a: &[Frame], b: &[Frame]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.index == b.index && a.key == b.key && a.data.read().unwrap()[..] == b.data.read().unwrap()[..]);
+        for _ in 0..300 {
+            let (mut frames, mut at, mut num) = (vec![], 100 + dice(50) as u64, 0);
+            for i in 0..1 + dice(80) {
+                let key = i == 0 || dice(20) == 0;
+                num = if key { 0 } else { num + 1 };
+                frames.push(Frame { data: info.repeat_frame(num).into(), key, index: at });
+                at += 1 + if dice(3) == 0 { dice(30) as u64 } else { 0 };
+            }
+            let (start, end) = (frames[0].index + dice(12) as u64, at + dice(9) as u64);
+            let want = old(&frames, start, end, &info);
+            assert!(same(&fill(frames.clone(), start, end, Some(&info)), &want));
+            // A recording gets the frames in pieces.
+            let mut part = frames.clone();
+            part[0].index = first_index(&part, start, end);
+            let (mut f, mut out) = (Filler::new(info.clone(), 0), vec![]);
+            for x in &part {
+                f.push(x, &mut out);
+                f.to((x.index + dice(4) as u64).min(part.iter().map(|p| p.index).find(|i| *i > x.index).unwrap_or(end)), &mut out);
+            }
+            f.to(end, &mut out);
+            assert!(same(&out, &want));
+        }
+    }
 }

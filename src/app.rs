@@ -2,6 +2,7 @@
 //! It has no window on screen. The settings window is a separate process,
 //! so it costs no RAM while it is closed.
 
+use crate::film;
 use crate::recorder::{self, Config, Shared, STATE_RECORDING, WM_APP_SAVED};
 use crate::settings::Settings;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,12 +26,14 @@ pub const WM_APP_STATUS: u32 = WM_APP + 4;
 pub const WM_APP_SAVE: u32 = WM_APP + 5;
 /// The window pauses the recorder, or lets it go on.
 pub const WM_APP_PAUSE: u32 = WM_APP + 6;
-/// To the window: 0 = clip not saved, 1 = saved, 2 = a save starts, 3 = another state, 4 = there is a new version.
+/// To the window: 0 = clip not saved, 1 = saved, 2 = a save starts, 3 = another state, 4 = there is a new version,
+/// 5 = a recording was saved, 6 = it was not possible, 7 = its file is not ready yet.
 pub const WM_APP_EVENT: u32 = WM_APP + 7;
 /// The tray menu asks for one of the `CMD_` numbers.
 pub const WM_APP_COMMAND: u32 = WM_APP + 8;
 /// Questions of the window. All answers are one more than the value. 0 = an older recorder that does not know.
-/// wParam: 1 = ms in the buffer, 2 = the keys that another program has (one bit for each), 3 = KB of a clip.
+/// wParam: 1 = ms in the buffer, 2 = the keys that another program has (one bit for each), 3 = KB of a clip,
+/// 5 = ms of the recording and one more (0 = there is none), 6 = 1 when another program has the key for it.
 pub const WM_APP_INFO: u32 = WM_APP + 9;
 pub const WINDOW_CLASS: PCWSTR = w!("openclip_main");
 pub const UI_CLASS: PCWSTR = w!("openclip_ui");
@@ -45,6 +48,10 @@ pub const CMD_QUIT: usize = 6;
 pub const CMD_PAUSE: usize = 7;
 /// The helper found the picture of a game.
 pub const CMD_COVER: usize = 8;
+/// Start or stop a recording.
+pub const CMD_RECORD: usize = 9;
+/// The number of the key for that, in `WM_HOTKEY`. The keys for clips have smaller ones.
+const RECORD: usize = 9;
 /// To a window that asks with `WM_APP_INFO` 4 and its handle: the technical values as text, in `WM_COPYDATA`.
 pub const DATA_STATS: usize = 0x0c11;
 
@@ -66,7 +73,7 @@ pub enum Mark {
     Off = 3,
     /// Grey with pause bars in place of the triangle.
     Paused = 4,
-    /// On a white tile: a clip was saved.
+    /// On a white tile: a clip was saved, or a recording goes on.
     Saved = 5,
 }
 
@@ -84,6 +91,11 @@ struct App {
     paused: bool,
     /// Keys that another program has: one bit for each key.
     keys_bad: u32,
+    record_bad: bool,
+    /// The user started a recording and did not see a popup for it.
+    film_asked: bool,
+    /// New settings wait for the end of the recording.
+    later: bool,
     guard: recorder::Guard,
     last_saved: String,
     taskbar_created: u32,
@@ -117,8 +129,19 @@ pub unsafe fn load_icon(mark: Mark, n: i32) -> HICON {
 }
 
 /// Show a popup. It is its own process and gone after some seconds, so the recorder needs no drawing code in RAM.
+/// The program file. `winget` starts it through a link in another folder. The settings and the updates need the real
+/// place.
+pub fn exe() -> std::io::Result<std::path::PathBuf> {
+    let p = std::env::current_exe()?;
+    Ok(match std::fs::read_link(&p) {
+        Ok(real) if real.is_absolute() => real,
+        Ok(real) => p.with_file_name("").join(real),
+        Err(_) => p,
+    })
+}
+
 fn popup(kind: &str, what: Option<&std::ffi::OsStr>) {
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = crate::app::exe() {
         let mut c = std::process::Command::new(exe);
         c.arg("--toast").arg(kind);
         unsafe {
@@ -161,7 +184,7 @@ pub unsafe fn set_autostart(on: bool) {
         return;
     }
     if on {
-        let exe = std::env::current_exe().unwrap_or_default();
+        let exe = crate::app::exe().unwrap_or_default();
         let value = wide(&format!("\"{}\"", exe.display()));
         let bytes = std::slice::from_raw_parts(value.as_ptr() as *const u8, value.len() * 2);
         let _ = RegSetValueExW(key, RUN_NAME, 0, REG_SZ, Some(bytes));
@@ -221,7 +244,10 @@ impl App {
         let new_game = game != 0 && game != self.sized_for;
         let other = self.sized != size(&want);
         self.screen_now = want;
-        if other && (new_game || self.chosen.is_some()) && !self.paused {
+        let again = other && (new_game || self.chosen.is_some()) && !self.paused;
+        // A recording must not end in the middle. It goes on with the size that it has.
+        self.later |= again && self.filming();
+        if again && !self.filming() {
             self.stop_recorder();
             self.start_recorder();
         } else {
@@ -237,7 +263,10 @@ impl App {
         if let Some(q) = self.mouse.take() {
             q.store(true, Ordering::Relaxed);
         }
-        let keys: Vec<(usize, crate::settings::Key)> = self.settings.keys().into_iter().enumerate().filter(|k| k.1.is_mouse()).collect();
+        let keys: Vec<(usize, crate::settings::Key)> = {
+            let record = self.settings.record().map(|k| (RECORD - 1, k));
+            self.settings.keys().into_iter().enumerate().chain(record).filter(|k| k.1.is_mouse()).collect()
+        };
         if keys.is_empty() {
             return;
         }
@@ -309,7 +338,11 @@ impl App {
     }
 
     fn start_recorder(&mut self) {
+        let film = self.filming();
         self.shared = Shared::new();
+        // A recording goes on in a new file.
+        self.shared.film.store(film, Ordering::Relaxed);
+        self.later = false;
         self.shared.notify.store(self.hwnd.0 as isize, Ordering::Relaxed);
         *self.shared.name.lock().unwrap() = self.naming();
         *self.shared.screen.lock().unwrap() = self.screen_now.clone();
@@ -325,6 +358,7 @@ impl App {
     /// Which game is in front? Every two seconds, for the length of the buffer.
     unsafe fn look(&mut self) {
         self.watch.look(self.settings.longest() as usize / 2);
+        *self.shared.film_game.lock().unwrap() = self.watch.game(1);
         self.aim(false);
         self.tell_discord();
     }
@@ -339,6 +373,60 @@ impl App {
         self.look();
         *self.shared.game.lock().unwrap() = self.watch.game(k.seconds as usize / 2);
         self.shared.save.fetch_max(k.seconds, Ordering::Relaxed);
+    }
+
+    fn filming(&self) -> bool {
+        self.shared.film.load(Ordering::Relaxed)
+    }
+
+    /// Start a recording, or stop it. The replay goes on in both cases.
+    unsafe fn film(&mut self) {
+        let on = !self.filming();
+        if on {
+            if self.paused {
+                self.pause();
+            }
+            self.look();
+            self.film_asked = true;
+        }
+        self.shared.film.store(on, Ordering::Relaxed);
+        self.tray(NIM_MODIFY);
+        tell(3);
+    }
+
+    /// A recording started or ended. `what` is one of the numbers in film.rs.
+    unsafe fn film_event(&mut self, what: usize) {
+        if what == film::STARTED {
+            if std::mem::take(&mut self.film_asked) && self.settings.popup {
+                popup("filming", None);
+            }
+        } else {
+            let path = film::LAST.lock().unwrap().clone().filter(|_| !matches!(what, film::FAILED | film::KEPT));
+            let kind = match what {
+                film::SAVED => "filmed",
+                film::FULL => "filmfull",
+                film::KEPT => "filmkept",
+                _ => "filmfailed",
+            };
+            popup(kind, path.as_ref().map(|p| p.as_os_str()));
+            tell(if path.is_some() { 5 } else if what == film::KEPT { 7 } else { 6 });
+            if path.is_some() {
+                self.tidy();
+            }
+            if self.later && !self.filming() && !self.paused {
+                self.stop_recorder();
+                self.start_recorder();
+            }
+        }
+        self.tray(NIM_MODIFY);
+        tell(3);
+    }
+
+    /// Too many clips? Its own process looks at the files.
+    fn tidy(&self) {
+        if self.settings.limit_gb > 0 {
+            crate::ui::open_window(&["--tidy".to_string()]);
+        }
     }
 
     /// Does the recorder still work? If not, tell the user and start it again.
@@ -370,6 +458,7 @@ impl App {
     unsafe fn pause(&mut self) {
         self.paused = !self.paused;
         if self.paused {
+            self.shared.film.store(false, Ordering::Relaxed);
             self.stop_recorder();
         } else {
             self.start_recorder();
@@ -393,6 +482,12 @@ impl App {
         }
     }
 
+    unsafe fn register_record(&mut self) {
+        self.record_bad = self.settings.record().map_or(false, |k| {
+            !k.is_mouse() && RegisterHotKey(self.hwnd, RECORD as i32, HOT_KEY_MODIFIERS(k.mods) | MOD_NOREPEAT, k.vk).is_err()
+        });
+    }
+
     /// Tell which key does not work.
     fn key_alarm(&self) {
         if let Some(k) = self.settings.keys().get(self.keys_bad.trailing_zeros() as usize) {
@@ -402,7 +497,7 @@ impl App {
 
     unsafe fn tray(&mut self, action: NOTIFY_ICON_MESSAGE) {
         let recording = !self.paused && self.shared.state.load(Ordering::Relaxed) == STATE_RECORDING;
-        let mark = if self.flash {
+        let mark = if self.flash || self.filming() {
             Mark::Saved
         } else if recording {
             Mark::On
@@ -419,11 +514,15 @@ impl App {
                 let _ = DestroyIcon(old);
             }
         }
-        let mut tip = format!(
-            "OpenClip: {}. {} saves a clip.",
-            if recording { "recording" } else if self.paused { "paused" } else { "not recording" },
-            self.settings.hotkey_name()
-        );
+        let mut tip = match self.settings.record().filter(|_| self.filming()) {
+            Some(k) => format!("OpenClip: recording. {} stops it.", k.name()),
+            None if self.filming() => "OpenClip: recording.".to_string(),
+            None => format!(
+                "OpenClip: {}. {} saves a clip.",
+                if recording { "replay on" } else if self.paused { "paused" } else { "replay off" },
+                self.settings.hotkey_name()
+            ),
+        };
         if !self.last_saved.is_empty() {
             tip.push_str(&format!(" Last clip: {}", self.last_saved));
         }
@@ -449,7 +548,7 @@ impl App {
 
     /// The menu is its own process, like the popups. So the recorder needs no drawing code in RAM.
     unsafe fn menu(&mut self) {
-        if let Ok(exe) = std::env::current_exe() {
+        if let Ok(exe) = crate::app::exe() {
             // The menu must get the keyboard, and it closes when the user clicks somewhere else.
             let _ = AllowSetForegroundWindow(ASFW_ANY);
             let _ = std::process::Command::new(exe).arg("--tray").spawn();
@@ -470,12 +569,13 @@ impl App {
             }
             CMD_SETTINGS => {
                 // The window is its own process. It is gone when the user closes it.
-                if let Ok(exe) = std::env::current_exe() {
+                if let Ok(exe) = crate::app::exe() {
                     let _ = std::process::Command::new(exe).arg("--ui").spawn();
                 }
             }
             CMD_AUTOSTART => set_autostart(!autostart_is_on()),
             CMD_PAUSE => self.pause(),
+            CMD_RECORD => self.film(),
             CMD_COVER => {
                 self.no_cover.clear();
                 self.tell_discord();
@@ -513,28 +613,22 @@ impl App {
             self.watch_mouse();
             self.key_alarm();
         }
-        let mut a = old.clone();
-        a.popup = self.settings.popup;
-        a.sound = self.settings.sound;
-        a.volume = self.settings.volume;
-        a.mic_volume = self.settings.mic_volume;
-        self.shared.mic_volume.store(a.mic_volume, Ordering::Relaxed);
-        a.updates = self.settings.updates;
-        a.told = self.settings.told.clone();
-        a.sort = self.settings.sort;
-        a.column = self.settings.column;
-        a.name = self.settings.name.clone();
-        (a.date, a.folders, a.corner, a.discord) = (self.settings.date, self.settings.folders, self.settings.corner, self.settings.discord);
-        a.screen = self.settings.screen.clone();
-        a.games = self.settings.games.clone();
-        self.watch.set_own(&a.games);
+        if old.record() != self.settings.record() {
+            let _ = UnregisterHotKey(self.hwnd, RECORD as i32);
+            self.register_record();
+            self.watch_mouse();
+        }
+        self.shared.mic_volume.store(self.settings.mic_volume, Ordering::Relaxed);
+        self.watch.set_own(&self.settings.games);
         *self.shared.name.lock().unwrap() = self.naming();
-        // The buffer depends only on the longest clip.
-        let same = a.longest() == self.settings.longest();
-        a.set_keys(self.settings.keys());
-        if (a != self.settings || !same) && !self.paused {
-            self.stop_recorder();
-            self.start_recorder();
+        if old.restarts(&self.settings) && !self.paused {
+            if self.filming() {
+                // The recording must not end now. The new settings start after it.
+                self.later = true;
+            } else {
+                self.stop_recorder();
+                self.start_recorder();
+            }
         }
         self.watch.see();
         self.aim(true);
@@ -549,6 +643,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
     let app = &mut *APP;
     match msg {
+        WM_HOTKEY if wp.0 == RECORD => app.film(),
+        film::WM_APP_FILM => app.film_event(wp.0),
         WM_HOTKEY => app.save(wp.0.wrapping_sub(1)),
         WM_APP_TRAY => match lp.0 as u32 {
             WM_RBUTTONUP | WM_CONTEXTMENU => app.menu(),
@@ -563,6 +659,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 // The icon is a full disc for a moment: the clip is on the disk.
                 app.flash = true;
                 SetTimer(hwnd, TIMER_FLASH, 1500, None);
+                app.tidy();
             }
             app.tray(NIM_MODIFY);
             // The popup process also plays the sound.
@@ -591,6 +688,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     SendMessageTimeoutW(HWND(lp.0 as *mut _), WM_COPYDATA, WPARAM(hwnd.0 as usize), LPARAM(&d as *const _ as isize), SMTO_ABORTIFHUNG, 200, None);
                     0
                 }
+                // One more already, or 0. A recording that starts just now counts too.
+                5 => return LRESULT(app.shared.film_ms.load(Ordering::Relaxed).max(app.filming() as u32) as isize),
+                6 => app.record_bad as u32,
                 _ => return LRESULT(0),
             };
             return LRESULT(v as isize + 1);
@@ -623,13 +723,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 // The other program may be gone now.
                 let bad = app.keys_bad;
                 app.register_keys(bad);
-                if app.keys_bad != bad {
+                let was = app.record_bad;
+                if was {
+                    app.register_record();
+                }
+                if app.keys_bad != bad || app.record_bad != was {
                     tell(3);
                 }
                 app.check();
             }
             app.tray(NIM_MODIFY);
         }
+        // Windows shuts down. A recording that is too long for the rest of the time is completed at the next start.
+        WM_ENDSESSION if wp.0 != 0 => app.stop_recorder(),
         WM_DESTROY => {
             app.stop_recorder();
             app.tray(NIM_DELETE);
@@ -650,7 +756,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 /// crashes at each start must not start for ever.
 fn start_again() {
     if crate::START.get().map_or(false, |t| t.elapsed().as_secs() > 60) {
-        if let Ok(exe) = std::env::current_exe() {
+        if let Ok(exe) = crate::app::exe() {
             let _ = std::process::Command::new(exe).arg("--again").spawn();
         }
     }
@@ -711,6 +817,9 @@ pub fn run(again: bool, paused: bool) {
             flash: false,
             paused,
             keys_bad: 0,
+            record_bad: false,
+            film_asked: false,
+            later: false,
             guard: Default::default(),
             last_saved: String::new(),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
@@ -736,7 +845,9 @@ pub fn run(again: bool, paused: bool) {
         }
         app.tray(NIM_ADD);
         app.register_keys(u32::MAX);
+        app.register_record();
         app.watch_mouse();
+        film::rescue_later(app.settings.folder.clone(), app.naming(), app.shared.clone());
         if app.keys_bad != 0 {
             app.key_alarm();
         } else if again {

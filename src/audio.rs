@@ -42,7 +42,7 @@ pub struct AudioRing {
 
 impl AudioRing {
     /// Another ring for the same time. With `same` it holds the same sound, else silence.
-    fn twin(&self, same: bool) -> AudioRing {
+    pub fn twin(&self, same: bool) -> AudioRing {
         let silent: Arc<[u8]> = Arc::from(&SILENT_FRAME[..]);
         let frames = if same { self.frames.clone() } else { self.frames.iter().map(|_| silent.clone()).collect() };
         AudioRing { frames, first: self.first, max: self.max }
@@ -53,7 +53,7 @@ impl AudioRing {
             self.push(Arc::from(&SILENT_FRAME[..]));
         }
     }
-    fn push(&mut self, f: Arc<[u8]>) {
+    pub fn push(&mut self, f: Arc<[u8]>) {
         self.frames.push_back(f);
         if self.frames.len() > self.max {
             self.frames.pop_front();

@@ -108,9 +108,7 @@ pub struct VideoInfo<'a> {
 /// AAC-LC, 48 kHz, stereo. One frame has 1024 samples.
 pub struct AudioInfo {
     pub frames: Vec<Arc<[u8]>>,
-    /// Samples at the start that the player must not play (decoder start-up and alignment).
-    pub skip: u32,
-    /// Silence before the first audio sample, in ms. Used when audio started after the video.
+    /// Silence before the first audio sample, in ms.
     pub lead_ms: u32,
     pub bitrate: u32,
     pub name: &'static str,
@@ -205,7 +203,7 @@ pub fn dinf(m: &mut Vec<u8>) {
     });
 }
 
-fn tkhd(m: &mut Vec<u8>, id: u32, group: u16, duration_ms: u32, volume: u16, width: u32, height: u32) {
+pub fn tkhd(m: &mut Vec<u8>, id: u32, group: u16, duration_ms: u32, volume: u16, width: u32, height: u32) {
     bx(m, b"tkhd", |m| {
         // In the movie. Only the picture and the mix are on: players must not play the parts too.
         u32b(m, if id <= 2 { 3 } else { 2 });
@@ -227,7 +225,7 @@ fn tkhd(m: &mut Vec<u8>, id: u32, group: u16, duration_ms: u32, volume: u16, wid
     });
 }
 
-fn mdhd_hdlr(m: &mut Vec<u8>, timescale: u32, duration: u32, kind: &[u8; 4], name: &str) {
+pub fn mdhd_hdlr(m: &mut Vec<u8>, timescale: u32, duration: u32, kind: &[u8; 4], name: &str) {
     bx(m, b"mdhd", |m| {
         u32b(m, 0);
         u32b(m, 0);
@@ -269,6 +267,41 @@ pub fn mp4a(m: &mut Vec<u8>, bitrate: u32) {
     });
 }
 
+/// The header of the video track: H.264.
+pub fn avc1(m: &mut Vec<u8>, v: &VideoInfo) {
+    bx(m, b"avc1", |m| {
+        zeros(m, 6);
+        u16b(m, 1); // data reference index
+        zeros(m, 16);
+        u16b(m, v.width as u16);
+        u16b(m, v.height as u16);
+        u32b(m, 0x0048_0000); // 72 dpi
+        u32b(m, 0x0048_0000);
+        u32b(m, 0);
+        u16b(m, 1); // frames per sample
+        zeros(m, 32); // compressor name
+        u16b(m, 0x0018);
+        u16b(m, 0xffff);
+        bx(m, b"avcC", |m| {
+            m.push(1);
+            m.push(v.sps[1]);
+            m.push(v.sps[2]);
+            m.push(v.sps[3]);
+            m.push(0xff); // 4-byte NAL lengths
+            m.push(0xe1); // 1 SPS
+            u16b(m, v.sps.len() as u16);
+            m.extend_from_slice(v.sps);
+            m.push(if v.pps2.is_some() { 2 } else { 1 });
+            u16b(m, v.pps.len() as u16);
+            m.extend_from_slice(v.pps);
+            if let Some(p) = v.pps2 {
+                u16b(m, p.len() as u16);
+                m.extend_from_slice(p);
+            }
+        });
+    });
+}
+
 fn build_moov(v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo], data_start: u32) -> Vec<u8> {
     let count = frames.len() as u32;
     // Frame numbers follow the real clock. A missing number means the frame before it stays longer.
@@ -306,37 +339,7 @@ fn build_moov(v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo], data_start: 
                         bx(m, b"stsd", |m| {
                             u32b(m, 0);
                             u32b(m, 1);
-                            bx(m, b"avc1", |m| {
-                                zeros(m, 6);
-                                u16b(m, 1); // data reference index
-                                zeros(m, 16);
-                                u16b(m, v.width as u16);
-                                u16b(m, v.height as u16);
-                                u32b(m, 0x0048_0000); // 72 dpi
-                                u32b(m, 0x0048_0000);
-                                u32b(m, 0);
-                                u16b(m, 1); // frames per sample
-                                zeros(m, 32); // compressor name
-                                u16b(m, 0x0018);
-                                u16b(m, 0xffff);
-                                bx(m, b"avcC", |m| {
-                                    m.push(1);
-                                    m.push(v.sps[1]);
-                                    m.push(v.sps[2]);
-                                    m.push(v.sps[3]);
-                                    m.push(0xff); // 4-byte NAL lengths
-                                    m.push(0xe1); // 1 SPS
-                                    u16b(m, v.sps.len() as u16);
-                                    m.extend_from_slice(v.sps);
-                                    m.push(if v.pps2.is_some() { 2 } else { 1 });
-                                    u16b(m, v.pps.len() as u16);
-                                    m.extend_from_slice(v.pps);
-                                    if let Some(p) = v.pps2 {
-                                        u16b(m, p.len() as u16);
-                                        m.extend_from_slice(p);
-                                    }
-                                });
-                            });
+                            avc1(m, v);
                         });
                         // Frame lengths. With no missing frame this is one entry: constant frame rate.
                         bx(m, b"stts", |m| {
@@ -377,7 +380,7 @@ fn build_moov(v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo], data_start: 
         for (i, a) in audio.iter().enumerate().skip(1).chain(audio.iter().enumerate().take(1)) {
         let a_count = a.frames.len() as u32;
         let a_samples = a_count * A_FRAME;
-        let playable_ms = ((a_samples.saturating_sub(a.skip)) as u64 * 1000 / A_RATE as u64) as u32;
+        let playable_ms = (a_samples as u64 * 1000 / A_RATE as u64) as u32;
         let a_ms = playable_ms.min(duration_ms.saturating_sub(a.lead_ms));
         bx(m, b"trak", |m| {
             tkhd(m, i as u32 + 2, 1, a.lead_ms + a_ms, 0x0100, 0, 0);
@@ -392,7 +395,7 @@ fn build_moov(v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo], data_start: 
                         u32b(m, 0x10000);
                     }
                     u32b(m, a_ms);
-                    u32b(m, a.skip);
+                    u32b(m, 0);
                     u32b(m, 0x10000);
                 });
             });
@@ -424,7 +427,7 @@ fn build_moov(v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo], data_start: 
 }
 
 /// Write a clip. `frames` must start with a keyframe.
-pub fn write(path: &Path, v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo]) -> io::Result<u64> {
+pub fn write(path: &Path, v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo]) -> io::Result<(u64, std::path::PathBuf)> {
     if frames.is_empty() || v.sps.len() < 4 || v.pps.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "no video data"));
     }
@@ -462,9 +465,30 @@ pub fn write(path: &Path, v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo]) 
         }
     }
     f.flush()?;
+    // After a power cut the name must not be there without the data.
+    f.get_ref().sync_all()?;
     drop(f);
-    std::fs::rename(&tmp, path)?;
-    Ok(head.len() as u64 + data_len)
+    Ok((head.len() as u64 + data_len, settle(&tmp, path)?))
+}
+
+/// Give a complete file its name. It never replaces a file: a clip and a recording can get the same name at the
+/// same moment. Then the second one gets a number.
+pub fn settle(from: &Path, to: &Path) -> io::Result<std::path::PathBuf> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let (a, stem) = (wide(from), to.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+    let mut at = to.to_path_buf();
+    for i in 2.. {
+        let b = wide(&at);
+        match unsafe { MoveFileExW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), MOVE_FILE_FLAGS(0)) } {
+            Ok(()) => return Ok(at),
+            Err(_) if at.exists() && i < 1000 => at = to.with_file_name(format!("{stem} {i}.mp4")),
+            Err(e) => return Err(io::Error::from_raw_os_error(e.code().0 & 0xffff)),
+        }
+    }
+    unreachable!()
 }
 
 #[cfg(test)]

@@ -157,7 +157,7 @@ pub fn look() -> State {
 
 /// The program file, the new one next to it, and the old one after the change.
 fn files() -> Option<[PathBuf; 3]> {
-    let exe = std::env::current_exe().ok()?;
+    let exe = crate::app::exe().ok()?;
     let stem = exe.file_stem()?.to_string_lossy().into_owned();
     Some([exe.clone(), exe.with_file_name(format!("{stem}-update.exe")), exe.with_file_name(format!("{stem}-before-update.exe"))])
 }
@@ -215,7 +215,7 @@ pub fn clean(all: bool) {
 /// After `install`, when the window is closed: end the old recorder, start the new one and the window.
 /// `state` is the last state of the recorder. One that did not run is not started, and a paused one stays paused.
 pub fn restart(state: isize) {
-    let Ok(exe) = std::env::current_exe() else { return };
+    let Ok(exe) = crate::app::exe() else { return };
     unsafe {
         let find = || FindWindowW(WINDOW_CLASS, None).ok().filter(|h| !h.is_invalid());
         if let Some(h) = find() {
